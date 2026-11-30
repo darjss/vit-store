@@ -275,7 +275,8 @@ const handleSwapItems = async (
 		io.store.markPaymentStatus(localPayment.paymentNumber, "cancelled");
 	}
 	const now = Date.now();
-	const nextRevision = io.store.checkout().revision + 1;
+	io.store.saveDelivery({});
+	const nextRevision = io.store.checkout().revision;
 	io.store.upsertPayment({
 		accountName: MESSENGER_BANK_TRANSFER.accountName,
 		accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
