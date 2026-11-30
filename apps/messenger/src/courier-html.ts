@@ -127,10 +127,16 @@ const renderDraftCard = (draft: CapturedDraft): string => {
 		.join("");
 	const quoteHtml =
 		draft.quotedTotal === null ? "" : ` · Чатад хэлсэн: ${esc(mnt(draft.quotedTotal))}`;
+	const catalogTotal =
+		draft.items.reduce((sum, i) => sum + i.price * i.qty, 0) + (draft.deliveryFee ?? 0);
+	const mismatchHtml =
+		draft.quotedTotal !== null && draft.quotedTotal !== catalogTotal
+			? `<span class="badge warn">Каталог ${esc(mnt(catalogTotal))}</span>`
+			: "";
 	return `<article class="card" data-card="${esc(draft.draftKey)}">
 		<div class="card-head">
 			<div class="order-id">${esc(draft.customerName)}</div>
-			<span class="badge info">Гар захиалга</span>
+			<div class="badges"><span class="badge info">Гар захиалга</span>${mismatchHtml}</div>
 		</div>
 		<div class="items">${itemsHtml}</div>
 		<div class="total mono">${esc(draft.phone)}${quoteHtml}</div>
