@@ -27,8 +27,10 @@ export type DispatchableOrder = {
 	address: string;
 	createdAt: Date | string;
 	customerPhone: string;
+	id: number;
 	notes: string | null;
 	orderNumber: string;
+	paymentNumber?: string;
 	paymentProvider: string;
 	paymentStatus: string;
 	products: Array<{
@@ -198,6 +200,40 @@ export const sendOrderToPacker = async (
 	}
 };
 
+export const sendPackerUpdate = async (
+	env: Env,
+	orderNumber: string,
+	seq: number,
+	detail: string,
+	keySuffix: string,
+): Promise<boolean> => {
+	const message = `#${seq} №${orderNumber} · ${detail}`;
+	try {
+		await send(
+			env,
+			TSOGZOLMAA_CONVERSATION_ID,
+			{ accountId: TSOGZOLMAA_ACCOUNT_ID, message },
+			`tsog_upd:${orderNumber}:${keySuffix}`,
+		);
+		log({
+			event: "packer_dispatch",
+			order_number: orderNumber,
+			outcome: "updated",
+			seq,
+		});
+		return true;
+	} catch (error) {
+		logError({
+			error: errorFields(error),
+			event: "packer_dispatch",
+			order_number: orderNumber,
+			outcome: "update_error",
+			seq,
+		});
+		return false;
+	}
+};
+
 export const formatMomDispatchNotice = (order: DispatchableOrder, seq: number): string => {
 	const paid = order.paymentStatus === "success";
 	const source =
@@ -221,6 +257,8 @@ const REASON_LABELS = new Map<string, string>([
 	["external_transfer_claim", "Төлбөрийн баримт / мэдэгдэл ирлээ"],
 	["handoff_followup", "Хэрэглэгч дахин бичлээ"],
 	["handoff_followup_photo", "Хэрэглэгч зураг/баримт явууллаа"],
+	["human_pause_followup", "Хэрэглэгч дахин бичлээ (ээж хариулсан чат)"],
+	["human_pause_followup_photo", "Хэрэглэгч зураг/баримт явууллаа (ээж хариулсан чат)"],
 	["missing_item", "Бараа дутуу ирсэн"],
 	["order_change", "Захиалга өөрчлөх / цуцлах"],
 	["order_create_failed", "Захиалга үүсгэхэд алдаа гарлаа"],
@@ -233,6 +271,23 @@ const REASON_LABELS = new Map<string, string>([
 ]);
 
 export const humanReasonLabel = (reason: string): string => REASON_LABELS.get(reason) ?? reason;
+
+export const fetchRecentOrders = async (env: Env, days = 3): Promise<Array<DispatchableOrder>> => {
+	const client = botClient(env);
+	if (client === undefined) {
+		return [];
+	}
+	const res = await client.order.getPaginatedOrders.query(
+		{
+			createdAfter: new Date(Date.now() - days * 24 * 60 * 60_000),
+			includeAllStatuses: true,
+			page: 1,
+			pageSize: 100,
+		},
+		{ signal: withTimeout() },
+	);
+	return res.orders;
+};
 
 export const fetchTodayOrders = async (env: Env): Promise<Array<DispatchableOrder>> => {
 	const client = botClient(env);

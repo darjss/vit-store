@@ -32,6 +32,13 @@ export type ResolvedThread = {
 	threadId?: string;
 };
 
+export type DispatchInfo = {
+	dispatched: boolean;
+	dispatchedAt?: number;
+	seq?: number;
+	ubDate?: string;
+};
+
 // Chat SDK Message -> plain serializable item for the Conversation DO. `raw`
 // is the Zernio message object with the envelope's top-level `metadata` merged
 // in by the adapter, so taps (postbackPayload) and platformMessageId survive.
@@ -125,6 +132,20 @@ export class Ingress extends Agent<Env> {
 			CREATE TABLE IF NOT EXISTS ops_meta (
 				key TEXT PRIMARY KEY,
 				value TEXT NOT NULL
+			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS order_threads (
+				order_number TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL,
+				phone TEXT,
+				created_at INTEGER NOT NULL
+			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS courier_marks (
+				order_number TEXT PRIMARY KEY,
+				state TEXT NOT NULL,
+				note TEXT,
+				updated_at INTEGER NOT NULL
 			)`;
 	}
 
@@ -233,6 +254,118 @@ export class Ingress extends Agent<Env> {
 		return row === undefined
 			? {}
 			: { customerName: row.customer_name ?? undefined, threadId: row.thread_id };
+	}
+
+	recordOrderThread(input: { orderNumber: string; phone?: string; threadId: string }): void {
+		void this.sql`
+			INSERT INTO order_threads (order_number, thread_id, phone, created_at)
+			VALUES (${input.orderNumber}, ${input.threadId}, ${input.phone ?? null}, ${Date.now()})
+			ON CONFLICT (order_number) DO UPDATE SET
+				thread_id = excluded.thread_id,
+				phone = COALESCE(excluded.phone, order_threads.phone)`;
+	}
+
+	resolveOrderThread(orderNumber: string, phone?: string): string | undefined {
+		const direct = this.sql<{ thread_id: string }>`
+			SELECT thread_id FROM order_threads WHERE order_number = ${orderNumber} LIMIT 1`[0];
+		if (direct !== undefined) {
+			return direct.thread_id;
+		}
+		if (phone) {
+			const byPhone = this.sql<{ thread_id: string }>`
+				SELECT thread_id FROM order_threads
+				WHERE phone = ${phone} ORDER BY created_at DESC LIMIT 1`[0];
+			if (byPhone !== undefined) {
+				return byPhone.thread_id;
+			}
+		}
+		return undefined;
+	}
+
+	getDispatchInfo(orderNumber: string): DispatchInfo {
+		const row = this.sql<{ dispatched_at: number; seq: number; ub_date: string }>`
+			SELECT seq, ub_date, dispatched_at FROM dispatched_orders
+			WHERE order_number = ${orderNumber} LIMIT 1`[0];
+		if (row === undefined) {
+			return { dispatched: false };
+		}
+		return {
+			dispatched: true,
+			dispatchedAt: row.dispatched_at,
+			seq: row.seq,
+			ubDate: row.ub_date,
+		};
+	}
+
+	listDispatchedByDate(ubDate: string): Array<{
+		dispatchedAt: number;
+		orderNumber: string;
+		paid: boolean;
+		seq: number;
+		total: number;
+	}> {
+		return this.sql<{
+			dispatched_at: number;
+			order_number: string;
+			paid: number;
+			seq: number;
+			total: number;
+		}>`
+			SELECT order_number, seq, total, paid, dispatched_at
+			FROM dispatched_orders
+			WHERE ub_date = ${ubDate}
+			ORDER BY seq ASC`.map((r) => ({
+			dispatchedAt: r.dispatched_at,
+			orderNumber: r.order_number,
+			paid: r.paid === 1,
+			seq: r.seq,
+			total: r.total,
+		}));
+	}
+
+	listCourierMarks(): Array<{
+		note: string | null;
+		orderNumber: string;
+		state: string;
+		updatedAt: number;
+	}> {
+		const cutoff = Date.now() - 4 * 24 * 60 * 60_000;
+		return this.sql<{
+			note: string | null;
+			order_number: string;
+			state: string;
+			updated_at: number;
+		}>`
+			SELECT order_number, state, note, updated_at
+			FROM courier_marks
+			WHERE updated_at >= ${cutoff}
+			ORDER BY updated_at DESC`.map((r) => ({
+			note: r.note,
+			orderNumber: r.order_number,
+			state: r.state,
+			updatedAt: r.updated_at,
+		}));
+	}
+
+	setCourierMark(orderNumber: string, state: "delivered" | "postponed", note?: string): void {
+		void this.sql`
+			INSERT INTO courier_marks (order_number, state, note, updated_at)
+			VALUES (${orderNumber}, ${state}, ${note ?? null}, ${Date.now()})
+			ON CONFLICT (order_number) DO UPDATE SET
+				state = excluded.state,
+				note = COALESCE(excluded.note, courier_marks.note),
+				updated_at = excluded.updated_at`;
+	}
+
+	aliasDispatchedOrder(input: {
+		orderNumber: string;
+		seq: number;
+		total: number;
+		ubDate: string;
+	}): void {
+		void this.sql`
+			INSERT OR IGNORE INTO dispatched_orders (order_number, ub_date, seq, total, paid, dispatched_at)
+			VALUES (${input.orderNumber}, ${input.ubDate}, ${input.seq}, ${input.total}, 0, ${Date.now()})`;
 	}
 
 	async dispatchOrderByNumber(orderNumber: string): Promise<{ dispatched: boolean; seq?: number }> {

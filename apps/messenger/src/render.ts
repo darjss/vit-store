@@ -41,11 +41,74 @@ export const renderTurn = async (opts: {
 	const ids = reply.action === undefined ? (reply.productIds ?? []).slice(0, 6) : [];
 	const cardsKey = `${turnId}:cards`;
 	if (ids.length > 0 && !hasSent(cardsKey)) {
-		if (await sendCards({ accountId, conversationId, env, ids, key: cardsKey })) {
+		const sent =
+			reply.sendAllPhotos === true && ids.length === 1 && ids[0] !== undefined
+				? await sendProductGallery({
+						accountId,
+						conversationId,
+						env,
+						hasSent,
+						key: cardsKey,
+						markSent,
+						productId: ids[0],
+					})
+				: await sendCards({ accountId, conversationId, env, ids, key: cardsKey });
+		if (sent) {
 			markSent(cardsKey);
 		}
 	}
 	return hasSent(cardsKey) ? ids : [];
+};
+
+const MAX_GALLERY_PHOTOS = 4;
+
+// Sends stock front + back/nutrition-label photos for a single product when the
+// customer asks to see photos or the label ("зураг байна уу", "найрлагын зураг").
+const sendProductGallery = async (opts: {
+	accountId: string;
+	conversationId: string;
+	env: Env;
+	hasSent: (key: string) => boolean;
+	key: string;
+	markSent: (key: string) => void;
+	productId: number;
+}): Promise<boolean> => {
+	const { accountId, conversationId, env, hasSent, key, markSent, productId } = opts;
+	const product = await storeClient(env)
+		.product.getProductById.query({ id: productId }, { signal: withTimeout() })
+		.catch(() => null);
+	if (product === null || product.images.length === 0) {
+		return sendCards({ accountId, conversationId, env, ids: [productId], key });
+	}
+	const urls = [
+		...new Set(
+			[...product.images]
+				.toSorted((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
+				.map((img) => img.url)
+				.filter((url) => url.length > 0),
+		),
+	].slice(0, MAX_GALLERY_PHOTOS);
+	if (urls.length === 0) {
+		return sendCards({ accountId, conversationId, env, ids: [productId], key });
+	}
+	for (const [index, url] of urls.entries()) {
+		const partKey = `${key}:img:${index}`;
+		if (hasSent(partKey)) {
+			continue;
+		}
+		await send(
+			env,
+			conversationId,
+			{
+				accountId,
+				attachmentType: "image",
+				attachmentUrl: squareImage(url),
+			},
+			partKey,
+		);
+		markSent(partKey);
+	}
+	return true;
 };
 
 // One product carousel, up to 10 cards. False when none of the ids exist.

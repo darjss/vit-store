@@ -196,6 +196,7 @@ const createOrder = async (
 			revision: checkout.revision,
 			total: res.total,
 		});
+		io.recordOrderThread(res.orderNumber, checkout.phone);
 		io.store.clearCart();
 		io.store.clearLastOutbound();
 		io.store.deleteMeta("delivery_source");
