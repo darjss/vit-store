@@ -15,6 +15,7 @@ export type ConversationIO = {
 	env: Env;
 	handoffToAdmin(reason: string, sendKey: string, extraLines?: Array<string>): Promise<void>;
 	markAdPivoted(): void;
+	recordOrderThread(orderNumber: string, phone?: string): void;
 	sendCards(ids: Array<number>, key: string): Promise<boolean>;
 	sendPart(key: string, body: Omit<ZernioSendBody, "accountId">): Promise<void>;
 	store: ConversationStore;
@@ -39,6 +40,7 @@ export const createConversationIO = (opts: {
 	adProducts(): Promise<Array<AdProduct>>;
 	env: Env;
 	handoffToAdmin(reason: string, sendKey: string, extraLines?: Array<string>): Promise<void>;
+	recordOrderThread(orderNumber: string, phone?: string): void;
 	store: ConversationStore;
 	thread: string;
 	triggerOrderDispatch(orderNumber: string): void;
@@ -52,6 +54,7 @@ export const createConversationIO = (opts: {
 		env: opts.env,
 		handoffToAdmin: opts.handoffToAdmin,
 		markAdPivoted: () => opts.store.setMeta("ad_pivoted", "1"),
+		recordOrderThread: opts.recordOrderThread,
 		sendCards: async (ids, key) => {
 			if (opts.store.outboxHas(key)) {
 				return true;

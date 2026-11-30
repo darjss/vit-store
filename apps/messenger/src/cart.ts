@@ -79,7 +79,7 @@ export const isCountrysideAddress = (address: string): boolean => COUNTRYSIDE_RE
 const STRIP_COMPLEX_NUMBERS_RE =
 	/(?:(?:хүннү|hunnu)\s*2222|(?<!\d)\d{1,2}\s*-?\s*(?:р|r)?\s*(?:хороолол|хороо|horoolol|horoo)(?![\p{L}\p{N}]))/giu;
 const ADDRESS_DETAIL_RE =
-	/(?:байр|тоот|орц|давхар|гудамж|хашаа|тоотын|bair|toot|orts|davhar|gudamj|hashaa|apt|door|block|блок|дэлгүүр|delguur|маркет|market|оффис|office|тауэр|tower|төв|tuv|буудал|buudal|эмнэлэг|emneleg|сургууль|surguuli|цэцэрлэг|tsetserleg|үлдээ|uldee|залга|zalga|байр\s*тоот\s*байхгүй|bair\s*toot\s*baihgui|\d)/iu;
+	/(?:байр|тоот|орц|давхар|гудамж|хашаа|тоотын|bair|toot|orts|davhar|gudamj|hashaa|apt|door|block|блок|дэлгүүр|delguur|маркет|market|оффис|office|тауэр|tower|төв|tuv|буудал|buudal|эмнэлэг|emneleg|сургууль|surguuli|цэцэрлэг|tsetserleg|яам|yaam|ажил|ajil|үүд|uud|хаалга|haalga|ресепшн|reception|харуул|haruul|жижүүр|jijuur|банк|bank|үлдээ|uldee|залга|zalga|байр\s*тоот\s*байхгүй|bair\s*toot\s*baihgui|\d)/iu;
 
 export const isIncompleteUbAddress = (address: string, note?: string): boolean => {
 	if (isCountrysideAddress(address)) {

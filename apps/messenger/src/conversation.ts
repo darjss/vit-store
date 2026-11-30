@@ -24,10 +24,15 @@ import {
 	type InboundItem,
 } from "./conversation-helpers";
 import { createConversationIO, type ConversationIO } from "./conversation-io";
+import { executeModifyOrder } from "./conversation-orders";
 import {
 	claimTransfer,
+	computeReminderDelaySeconds,
+	confirmOrderPaidInThread,
+	deliverOrderPaymentPrompt,
 	dispatchPaymentAction,
 	paymentTick,
+	runScheduledDeliveryReminder,
 	type PaymentTickResult,
 } from "./conversation-payments";
 import { ConversationStore, type InboxRow, type TurnOutcome } from "./conversation-store";
@@ -67,6 +72,9 @@ const FALLBACK_TEXT = "Шалгаад хэлье.";
 const HANDOFF_PAUSE_MS = 12 * 60 * 60_000;
 const PAUSE_FOLLOWUP_ALERT_MS = 15 * 60_000;
 const HUMAN_PAUSE_MS = 2 * 60 * 60_000;
+const HUMAN_LIGHT_PAUSE_MS = 15 * 60_000;
+const LIGHT_HUMAN_GREETING_RE =
+	/^(?:hi|hello|hey|сайн уу|сайн байна уу|sain uu|sain bnu|ok|ок|za|за|бга|бгаа|байгаа|bga|bgaa|iim bn|ийм бнаа?)[.!?,~\s]*$/iu;
 const PAYMENT_URGENT_RE =
 	/(?:данс|мөнгө|шилжүүл|төлбөр|төлсөн|тооцоо|баримт|dans|mungu|mongo|mongoo|shiljuul|tulbur|tolbor|tootsoo|barimt)/iu;
 const HUMAN_SETTLE_MS = 15_000;
@@ -78,6 +86,14 @@ const META_AUTO_REPLIES = new Set([
 ]);
 const isMetaAutoReply = (text: string | undefined): boolean =>
 	text !== undefined && META_AUTO_REPLIES.has(text.trim().toLowerCase());
+
+const isLightHumanReply = (m: ListedMessage): boolean => {
+	const text = m.message?.trim() ?? "";
+	if (text.length === 0) {
+		return true;
+	}
+	return text.length <= 20 && LIGHT_HUMAN_GREETING_RE.test(text);
+};
 
 const isHumanOutgoing = (m: ListedMessage, floorAt: number, now: number): number | undefined => {
 	if (m.direction !== "outgoing" || isMetaAutoReply(m.message)) {
@@ -92,6 +108,15 @@ const isHumanOutgoing = (m: ListedMessage, floorAt: number, now: number): number
 		? at
 		: undefined;
 };
+
+const followupReasonFor = (pauseKind: "handoff" | "human", hasPhoto: boolean): string =>
+	pauseKind === "human"
+		? hasPhoto
+			? "human_pause_followup_photo"
+			: "human_pause_followup"
+		: hasPhoto
+			? "handoff_followup_photo"
+			: "handoff_followup";
 
 const followupPayload = (
 	item: InboundItem | undefined,
@@ -129,6 +154,17 @@ export class Conversation extends Agent<Env> {
 			env: this.env,
 			handoffToAdmin: (reason, sendKey, extraLines) =>
 				this.handoffToAdmin(reason, sendKey, extraLines),
+			recordOrderThread: (orderNumber, phone) => {
+				const threadId = this.name ?? "";
+				if (!threadId) {
+					return;
+				}
+				this.ctx.waitUntil(
+					getAgentByName(this.env.Ingress, "default")
+						.then((ingress) => ingress.recordOrderThread({ orderNumber, phone, threadId }))
+						.catch(() => {}),
+				);
+			},
 			store: this.store,
 			thread: this.name ?? "",
 			triggerOrderDispatch: (orderNumber) => {
@@ -252,6 +288,36 @@ export class Conversation extends Agent<Env> {
 		this.store.setMeta("resumed_at", String(Date.now()));
 		this.clearHandoffInIngress();
 		return { resumed: true };
+	}
+
+	async notifyOrderDelivered(input: {
+		fallback?: {
+			items: Array<{ name: string; price: number; qty: number }>;
+			phone: string;
+			total: number;
+		};
+		force?: boolean;
+		orderNumber: string;
+	}) {
+		const io = this.io();
+		const res = await deliverOrderPaymentPrompt(io, input.orderNumber, input.fallback, input.force);
+		if (res.outcome === "delivered_sent" && res.paymentNumber !== undefined) {
+			const delaySec = computeReminderDelaySeconds(io);
+			if (delaySec !== null) {
+				await this.schedule(delaySec, "sendDeliveryReminder", {
+					paymentNumber: res.paymentNumber,
+				});
+			}
+		}
+		return res;
+	}
+
+	async sendDeliveryReminder(payload: { paymentNumber: string }) {
+		return runScheduledDeliveryReminder(this.io(), payload.paymentNumber);
+	}
+
+	async notifyOrderPaid(input: { countryside?: boolean; orderNumber: string }) {
+		return confirmOrderPaidInThread(this.io(), input.orderNumber, input.countryside);
 	}
 
 	adminTranscript() {
@@ -629,6 +695,7 @@ export class Conversation extends Agent<Env> {
 			checkout: () => this.store.checkout(),
 			latestPayment: () => this.store.latestPayment(),
 			markSeen: (ids) => this.store.markSeen(ids),
+			modifyOrder: (input) => executeModifyOrder(io, input),
 			onSearch: (hits) => this.detectAdPivot(adProducts, hits),
 			pendingPayments: () => this.store.pendingPayments(),
 			recentCustomerTexts: () => this.store.recentCustomerTexts(25),
@@ -868,7 +935,8 @@ export class Conversation extends Agent<Env> {
 	}
 
 	private async notifyPausedFollowup(row: InboxRow): Promise<void> {
-		if (this.store.getMeta("pause_kind") !== "handoff") {
+		const pauseKind = this.store.getMeta("pause_kind");
+		if (pauseKind !== "handoff" && pauseKind !== "human") {
 			return;
 		}
 		const payload = followupPayload(this.itemFromRow(row));
@@ -881,11 +949,14 @@ export class Conversation extends Agent<Env> {
 		) {
 			return;
 		}
-		const humanReply = await this.latestHumanReplySincePause(now);
-		if (humanReply !== undefined) {
-			this.applyHumanPauseAfterHandoff(humanReply.humanAt, humanReply.messages, now);
-			return;
+		if (pauseKind === "handoff") {
+			const humanReply = await this.latestHumanReplySincePause(now);
+			if (humanReply !== undefined) {
+				this.applyHumanPauseAfterHandoff(humanReply.humanAt, humanReply.messages, now);
+				return;
+			}
 		}
+		const reason = followupReasonFor(pauseKind, Boolean(payload.photoUrl));
 		const extraLines = [
 			...(payload.text ? [`Шинэ мессеж: ${payload.text.slice(0, 300)}`] : []),
 			...(payload.photoUrl ? [`Зураг: ${payload.photoUrl}`] : []),
@@ -893,7 +964,7 @@ export class Conversation extends Agent<Env> {
 		const res = await sendTelegramAlert(this.env, {
 			customerName: this.store.getMeta("customer_name"),
 			extraLines,
-			reason: payload.photoUrl ? "handoff_followup_photo" : "handoff_followup",
+			reason,
 			recentTexts: this.store.recentCustomerTexts(6),
 			threadId: this.name ?? "",
 		}).catch(() => undefined);
@@ -997,19 +1068,21 @@ export class Conversation extends Agent<Env> {
 			const cutoverAt = this.env.CUTOVER_AT ? Date.parse(this.env.CUTOVER_AT) : 0;
 			const floorAt = Math.max(resumedAt, Number.isFinite(cutoverAt) ? cutoverAt : 0);
 			this.syncHumanReplies(messages, floorAt, now);
-			const humanAt = messages
-				.map((m) => isHumanOutgoing(m, floorAt, now))
-				.find((at): at is number => at !== undefined);
-			if (humanAt === undefined || humanAt + HUMAN_PAUSE_MS <= now) {
+			const humanMsg = messages.find((m) => isHumanOutgoing(m, floorAt, now) !== undefined);
+			const humanAt = humanMsg === undefined ? undefined : isHumanOutgoing(humanMsg, floorAt, now);
+			const light = humanMsg !== undefined && isLightHumanReply(humanMsg);
+			const pauseMs = light ? HUMAN_LIGHT_PAUSE_MS : HUMAN_PAUSE_MS;
+			if (humanAt === undefined || humanAt + pauseMs <= now) {
 				return messages;
 			}
-			this.store.setMeta("paused_until", String(humanAt + HUMAN_PAUSE_MS));
+			this.store.setMeta("paused_until", String(humanAt + pauseMs));
 			this.store.setMeta("pause_kind", "human");
 			this.store.setMeta("paused_at", String(humanAt));
 			this.clearHandoffInIngress();
 			log({
 				event: "human_pause",
 				human_at: new Date(humanAt).toISOString(),
+				light,
 				thread: this.name ?? "",
 			});
 			return messages;

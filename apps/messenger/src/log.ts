@@ -61,12 +61,32 @@ export type LogEvent =
 			thread: string;
 	  }
 	| { event: "history_prefill"; outcome: string; thread: string }
-	| { event: "human_pause"; human_at: string; thread: string }
+	| { event: "human_pause"; human_at: string; light?: boolean; thread: string }
+	| {
+			action: "cancel" | "swap_items" | "update_delivery";
+			applied: boolean;
+			event: "order_modify";
+			order_number?: string;
+			reason?: string;
+			thread: string;
+	  }
+	| {
+			action:
+				| "delivered"
+				| "draft_dismissed"
+				| "draft_imported"
+				| "iban_sent"
+				| "paid"
+				| "postponed";
+			event: "courier_action";
+			order_number: string;
+			thread?: string;
+	  }
 	| {
 			error?: { message: string; name: string };
 			event: "packer_dispatch";
 			order_number: string;
-			outcome: "error" | "sent";
+			outcome: "error" | "sent" | "update_error" | "updated";
 			seq: number;
 			total?: number;
 	  }

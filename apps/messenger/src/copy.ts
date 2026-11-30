@@ -151,6 +151,7 @@ export const formatBankDue = (input: {
 	accountName: string;
 	accountNumber: string;
 	delivered: boolean;
+	includePrompt?: boolean;
 	items?: Array<{ name: string; price: number; qty: number }>;
 	phone?: string;
 	total: number;
@@ -160,11 +161,11 @@ export const formatBankDue = (input: {
 	const header = input.delivered
 		? `Бараа очлоо. ${itemPrefix}${priceText}`
 		: `${itemPrefix}${priceText} шилжүүлээрэй`;
-	return [
-		header,
-		`Хаан банк ${input.accountNumber} (${input.accountName})`,
-		`Утга: ${input.phone ?? "утасны дугаар"} · баримтаа явуулаарай`,
-	].join("\n");
+	const refLine =
+		input.includePrompt === false
+			? `Утга: ${input.phone ?? "утасны дугаар"}`
+			: `Утга: ${input.phone ?? "утасны дугаар"} · баримтаа явуулаарай`;
+	return [header, `Хаан банк ${input.accountNumber} (${input.accountName})`, refLine].join("\n");
 };
 
 export const formatReminder = (input: {

@@ -11,6 +11,7 @@ import {
 	phonesInText,
 	type CartLine,
 } from "./cart";
+import type { ModifyOrderInput, ModifyOrderResult } from "./conversation-orders";
 import type { Checkout, Payment } from "./conversation-store";
 import type { Env } from "./env";
 import { botClient, storeClient, withTimeout } from "./store";
@@ -94,6 +95,7 @@ export type ToolDeps = {
 	checkout(): Checkout;
 	latestPayment(): Payment | undefined;
 	markSeen(ids: Array<number>): void;
+	modifyOrder(input: ModifyOrderInput): Promise<ModifyOrderResult>;
 	onSearch(hits: Array<SearchHit>): void;
 	pendingPayments(): Array<Payment>;
 	recentCustomerTexts(): Array<string>;
@@ -105,6 +107,7 @@ export const replyInputSchema = v.object({
 	productIds: v.optional(
 		v.pipe(v.array(v.pipe(v.number(), v.integer(), v.minValue(1))), v.maxLength(6)),
 	),
+	sendAllPhotos: v.optional(v.boolean()),
 	text: v.optional(v.pipe(v.string(), v.maxLength(140))),
 });
 
@@ -431,9 +434,35 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 
 	handoff: tool({
 		description:
-			"Админ руу шилжүүлэх. Бараа ирээгүй, гэмтэлтэй/буруу ирсэн, захиалга засах/цуцлах, гомдол, гааль/хууль, админд өгсөн захиалга олдсонгүй эсвэл хүнтэй ярих хүсэлт. Админд харагдах товч тайлбарыг note-д бич (харилцагчид илгээгдэхгүй). Дуудсаны дараа reply хэрэггүй.",
+			"Админ руу шилжүүлэх. Бараа ирээгүй, гэмтэлтэй/буруу ирсэн, modify_order амжилтгүй болсон захиалгын өөрчлөлт/цуцлалт, гомдол, гааль/хууль, админд өгсөн захиалга олдсонгүй эсвэл хүнтэй ярих хүсэлт. Админд харагдах товч тайлбарыг note-д бич (харилцагчид илгээгдэхгүй). Дуудсаны дараа reply хэрэггүй.",
 		execute: async ({ note, reason }) => ({ handedOff: true, note, reason }),
 		inputSchema: valibotSchema(handoffInputSchema),
+	}),
+
+	modify_order: tool({
+		description:
+			"Өгсөн захиалгад тэмдэглэл нэмэх/хаяг, утас засах (update_delivery), төлөгдөөгүй захиалгын бараа солих (swap_items — шинэ бараагаа search_products-аар хайсны дараа бүх авах барааг items-д дамжуул), эсвэл цуцлах (cancel). applied: true бол handoff бүү дууд; applied: false бол handoff дууд.",
+		execute: async (input) => deps.modifyOrder(input),
+		inputSchema: valibotSchema(
+			v.object({
+				action: v.picklist(["update_delivery", "swap_items", "cancel"]),
+				address: v.optional(v.pipe(v.string(), v.minLength(10), v.maxLength(500))),
+				items: v.optional(
+					v.pipe(
+						v.array(
+							v.object({
+								productId: v.pipe(v.number(), v.integer(), v.minValue(1)),
+								quantity: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(20)),
+							}),
+						),
+						v.minLength(1),
+						v.maxLength(10),
+					),
+				),
+				note: v.optional(v.pipe(v.string(), v.minLength(1), v.maxLength(300))),
+				phone: v.optional(v.pipe(v.string(), v.minLength(8), v.maxLength(30))),
+			}),
+		),
 	}),
 
 	order_status: tool({
