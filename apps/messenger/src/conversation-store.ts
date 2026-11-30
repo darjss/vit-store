@@ -588,6 +588,13 @@ export class ConversationStore {
 		return row === undefined ? undefined : toPayment(row);
 	}
 
+	paymentByOrderNumber(orderNumber: string): Payment | undefined {
+		const row = this.agent.sql<PaymentDbRow>`
+			SELECT * FROM payments WHERE order_number = ${orderNumber}
+			ORDER BY created_at DESC LIMIT 1`[0];
+		return row === undefined ? undefined : toPayment(row);
+	}
+
 	paymentByRevision(revision: number): Payment | undefined {
 		const row = this.agent.sql<PaymentDbRow>`
 			SELECT * FROM payments WHERE revision = ${revision}`[0];

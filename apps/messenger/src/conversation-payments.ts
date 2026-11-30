@@ -475,11 +475,210 @@ export const claimTransfer = async (
 	return true;
 };
 
+const BANK_DEDUPE_MS = 2 * 60_000;
+const AUTO_REMINDER_DELAY_MS = 18 * 60 * 60_000;
+
+const recentlySentBank = (io: ConversationIO, now = Date.now()): boolean => {
+	const last = Number(io.store.getMeta("last_bank_sent_at") ?? "0");
+	return Number.isFinite(last) && last > 0 && now - last < BANK_DEDUPE_MS;
+};
+
+const markBankSent = (io: ConversationIO, now = Date.now()): void => {
+	io.store.setMeta("last_bank_sent_at", String(now));
+};
+
+// Computes the delay in seconds until the 1x polite post-delivery reminder,
+// staying strictly inside Meta's 23h window and outside UB quiet hours (21:30-08:59).
+export const computeReminderDelaySeconds = (
+	io: ConversationIO,
+	now = Date.now(),
+): number | null => {
+	const lastInbound = Number(io.store.getMeta("last_inbound_at") ?? "0");
+	if (!Number.isFinite(lastInbound) || lastInbound <= 0) {
+		return null;
+	}
+	const windowClosesAt = lastInbound + 22.5 * 60 * 60_000;
+	let target = Math.min(now + AUTO_REMINDER_DELAY_MS, windowClosesAt);
+	if (target <= now + 5 * 60_000) {
+		return null;
+	}
+	if (isQuietHoursUB(target)) {
+		const ub = new Date(target + 8 * 60 * 60_000);
+		const hour = ub.getUTCHours();
+		const nextMorningUb = new Date(ub.getTime());
+		if (hour >= 21) {
+			nextMorningUb.setUTCDate(nextMorningUb.getUTCDate() + 1);
+		}
+		nextMorningUb.setUTCHours(9, 5, 0, 0);
+		const candidate = nextMorningUb.getTime() - 8 * 60 * 60_000;
+		if (candidate < windowClosesAt && candidate > now + 5 * 60_000) {
+			target = candidate;
+		} else {
+			return null;
+		}
+	}
+	return Math.max(300, Math.round((target - now) / 1000));
+};
+
+export const deliverOrderPaymentPrompt = async (
+	io: ConversationIO,
+	orderNumber: string,
+	fallback?: {
+		items: Array<{ name: string; price: number; qty: number }>;
+		phone: string;
+		total: number;
+	},
+	force = false,
+): Promise<{
+	outcome: "already_paid" | "delivered_sent" | "not_found" | "ops_nudged" | "skipped";
+	paymentNumber?: string;
+}> => {
+	const now = Date.now();
+	const row = io.store.paymentByOrderNumber(orderNumber);
+	const key = `order_${orderNumber}:delivered`;
+	if (row !== undefined) {
+		io.store.markPaymentDeliveredAt(row.paymentNumber, now);
+		if (row.status === "success") {
+			return { outcome: "already_paid", paymentNumber: row.paymentNumber };
+		}
+		if (!force && (row.claimed || io.store.outboxHas(key))) {
+			return { outcome: "skipped", paymentNumber: row.paymentNumber };
+		}
+		if (!io.store.within23h(now)) {
+			await nudgeOps(io, row, "Хүргэгдсэн (23ц хэтэрсэн, төлбөр хүлээгдэж байна)");
+			return { outcome: "ops_nudged", paymentNumber: row.paymentNumber };
+		}
+		await sendBankDetails(io, force ? `${key}:${now}` : key, row.paymentNumber, true, true);
+		io.store.markOutbox(key);
+		log({
+			action: "delivered_sent",
+			claimed: row.claimed ? 1 : 0,
+			event: "payment",
+			payment_number: row.paymentNumber,
+			status: row.status,
+			thread: io.thread,
+		});
+		return { outcome: "delivered_sent", paymentNumber: row.paymentNumber };
+	}
+	if (fallback === undefined) {
+		return { outcome: "not_found" };
+	}
+	if (!force && io.store.outboxHas(key)) {
+		return { outcome: "skipped" };
+	}
+	if (!io.store.within23h(now)) {
+		return { outcome: "ops_nudged" };
+	}
+	await io.sendPart(force ? `${key}:${now}` : key, {
+		message: formatBankDue({
+			accountName: MESSENGER_BANK_TRANSFER.accountName,
+			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			delivered: true,
+			items: fallback.items,
+			phone: fallback.phone,
+			total: fallback.total,
+		}),
+	});
+	io.store.markOutbox(key);
+	markBankSent(io, now);
+	return { outcome: "delivered_sent" };
+};
+
+export const runScheduledDeliveryReminder = async (
+	io: ConversationIO,
+	paymentNumber: string,
+): Promise<"ops_nudged" | "reminder_sent" | "skipped"> => {
+	const now = Date.now();
+	const row = io.store.paymentByNumber(paymentNumber);
+	const reminderKey = `pay_${paymentNumber}:auto_reminder`;
+	const doneKey = `${reminderKey}:done`;
+	if (
+		row === undefined ||
+		row.status !== "pending" ||
+		row.claimed ||
+		io.store.outboxHas(doneKey) ||
+		isQuietHoursUB(now)
+	) {
+		return "skipped";
+	}
+	const live = await fetchLiveStatus(io, row);
+	if (live.status === "success" || live.status === "customer_claimed_paid") {
+		if (live.status === "success") {
+			io.store.markPaymentStatus(paymentNumber, "success");
+		}
+		return "skipped";
+	}
+	if (!io.store.within23h(now)) {
+		if (await nudgeOps(io, row, "Төлбөр ороогүй (23ц хэтэрсэн)")) {
+			io.store.markOutbox(doneKey);
+			return "ops_nudged";
+		}
+		return "skipped";
+	}
+	await io.sendPart(`${reminderKey}:text`, {
+		message: formatReminder({
+			accountNumber: row.accountNumber,
+			orderNumber: row.orderNumber,
+			phone: row.phone,
+			total: row.total,
+		}),
+	});
+	await io.sendPart(`${reminderKey}:btn`, {
+		buttons: [
+			{
+				payload: `transfer_done:${row.paymentNumber}`,
+				title: "Шилжүүлсэн",
+				type: "postback",
+			},
+		],
+		message: TRANSFER_PROMPT,
+	});
+	io.store.markOutbox(doneKey);
+	log({
+		action: "reminder_sent",
+		claimed: 0,
+		event: "payment",
+		payment_number: row.paymentNumber,
+		status: row.status,
+		thread: io.thread,
+	});
+	return "reminder_sent";
+};
+
+export const confirmOrderPaidInThread = async (
+	io: ConversationIO,
+	orderNumber: string,
+	countryside = false,
+): Promise<{ sent: boolean }> => {
+	const row = io.store.paymentByOrderNumber(orderNumber);
+	const key = row ? `pay_${row.paymentNumber}:paid` : `order_${orderNumber}:paid`;
+	if (row !== undefined) {
+		io.store.markPaymentStatus(row.paymentNumber, "success");
+	}
+	if (io.store.outboxHas(key) || !io.store.within23h()) {
+		io.store.markOutbox(key);
+		return { sent: false };
+	}
+	await io.sendPart(key, { message: formatPaid(row?.countryside ?? countryside) });
+	if (row !== undefined) {
+		log({
+			action: "paid_sent",
+			claimed: row.claimed ? 1 : 0,
+			event: "payment",
+			payment_number: row.paymentNumber,
+			status: "success",
+			thread: io.thread,
+		});
+	}
+	return { sent: true };
+};
+
 export const sendBankDetails = async (
 	io: ConversationIO,
 	key: string,
 	paymentNumber: string,
 	delivered = false,
+	skipDedupe = false,
 ): Promise<void> => {
 	const row = io.store.paymentByNumber(paymentNumber);
 	if (row === undefined) {
@@ -489,11 +688,15 @@ export const sendBankDetails = async (
 		await io.sendPart(`${key}:bank`, { message: ALREADY_PAID });
 		return;
 	}
+	if (!skipDedupe && recentlySentBank(io)) {
+		return;
+	}
 	await io.sendPart(`${key}:bank`, {
 		message: formatBankDue({
 			accountName: MESSENGER_BANK_TRANSFER.accountName,
 			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
 			delivered,
+			includePrompt: false,
 			items: row.items,
 			phone: row.phone,
 			total: row.total,
@@ -509,6 +712,7 @@ export const sendBankDetails = async (
 		],
 		message: TRANSFER_PROMPT,
 	});
+	markBankSent(io);
 };
 
 const sendExternalPaymentAlert = async (
@@ -572,6 +776,9 @@ const handleDbOrderDetails = async (
 	turnId: string,
 	action: Extract<PaymentAction, { kind: "db_order_details" }>,
 ): Promise<string> => {
+	if (recentlySentBank(io)) {
+		return "payment_db_order_details_deduped";
+	}
 	await io.sendPart(`${turnId}:db_bank`, {
 		message: formatBankDue({
 			accountName: MESSENGER_BANK_TRANSFER.accountName,
@@ -582,6 +789,7 @@ const handleDbOrderDetails = async (
 			total: action.total,
 		}),
 	});
+	markBankSent(io);
 	return "payment_db_order_details";
 };
 
@@ -590,6 +798,9 @@ const handleCatalogDetails = async (
 	turnId: string,
 	action: Extract<PaymentAction, { kind: "catalog_details" }>,
 ): Promise<string> => {
+	if (recentlySentBank(io)) {
+		return "payment_catalog_details_deduped";
+	}
 	const phone = action.phone ?? io.store.checkout().phone;
 	await io.sendPart(`${turnId}:cat_bank`, {
 		message: formatBankDue({
@@ -601,6 +812,7 @@ const handleCatalogDetails = async (
 			total: action.total,
 		}),
 	});
+	markBankSent(io);
 	const summary = action.items.map((i) => `${i.name} ×${i.qty}`).join(", ");
 	await sendExternalPaymentAlert(io, `${turnId}:cat_bank_alert`, "catalog_payment_quoted", [
 		`Бараа: ${summary}`,
