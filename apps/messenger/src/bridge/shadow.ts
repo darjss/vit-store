@@ -48,7 +48,9 @@ const messageListSchema = v.looseObject({
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
 const TWELVE_HOURS_MS = 12 * 60 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
+const SEVENTY_TWO_HOURS_MS = 72 * 60 * 60_000;
 
 export type CapturedDraftItem = {
 	label: string;
@@ -62,6 +64,7 @@ export type CapturedDraft = {
 	conversationId: string;
 	createdAt: number;
 	customerName: string;
+	deliveryFee: number | null;
 	draftKey: string;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
@@ -78,6 +81,68 @@ const capturedDraftItemsSchema = v.array(
 		qty: v.number(),
 	}),
 );
+
+type CapturedDraftRow = {
+	address: string;
+	conversation_id: string;
+	created_at: number;
+	customer_name: string;
+	delivery_fee: number | null;
+	draft_key: string;
+	items_json: string;
+	order_number: string | null;
+	phone: string;
+	quoted_total: number | null;
+	status: string;
+};
+
+const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
+	const parsed = v.safeParse(capturedDraftItemsSchema, JSON.parse(r.items_json));
+	return {
+		address: r.address,
+		conversationId: r.conversation_id,
+		createdAt: r.created_at,
+		customerName: r.customer_name,
+		deliveryFee: r.delivery_fee,
+		draftKey: r.draft_key,
+		items: parsed.success ? parsed.output : [],
+		orderNumber: r.order_number,
+		phone: r.phone,
+		quotedTotal: r.quoted_total,
+		status: r.status,
+	};
+};
+
+// An order Mom quoted in the last day, with a valid phone, an address and at least
+// one active catalog item. Anything else stays out of the review list.
+const draftFromOrder = (
+	order: ExtractedOrder,
+	messages: Array<ChatMessage>,
+	byId: Map<number, CatalogProduct>,
+	now: number,
+) => {
+	const quotedAt = order.quotedAtMsg === null ? undefined : messages[order.quotedAtMsg]?.at;
+	if (
+		order.cancelled ||
+		order.quotedTotal === null ||
+		quotedAt === undefined ||
+		now - Date.parse(quotedAt) > DAY_MS
+	) {
+		return null;
+	}
+	const phone = normalizePhone(order.phone ?? "");
+	const address = order.address?.trim() ?? "";
+	const items: Array<CapturedDraftItem> = order.items.flatMap((item) => {
+		const prod = item.productId === null ? undefined : byId.get(item.productId);
+		return prod?.status === "active"
+			? [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }]
+			: [];
+	});
+	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
+		return null;
+	}
+	return { address, deliveryFee: order.deliveryFee, items, phone, quotedTotal: order.quotedTotal };
+};
 
 const detectMediaType = (buf: Uint8Array): string => {
 	if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -234,8 +299,14 @@ export class OrderBridge extends Agent<Env> {
 				quoted_total INTEGER,
 				status TEXT NOT NULL DEFAULT 'pending',
 				order_number TEXT,
-				created_at INTEGER NOT NULL
+				created_at INTEGER NOT NULL,
+				delivery_fee INTEGER
 			)`;
+		// The first captured_drafts shipped without delivery_fee.
+		const columns = this.sql<{ name: string }>`PRAGMA table_info(captured_drafts)`;
+		if (!columns.some((c) => c.name === "delivery_fee")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN delivery_fee INTEGER`;
+		}
 	}
 
 	async tick(): Promise<{
@@ -321,71 +392,16 @@ export class OrderBridge extends Agent<Env> {
 
 	listCapturedDrafts(): Array<CapturedDraft> {
 		const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS;
-		return this.sql<{
-			address: string;
-			conversation_id: string;
-			created_at: number;
-			customer_name: string;
-			draft_key: string;
-			items_json: string;
-			order_number: string | null;
-			phone: string;
-			quoted_total: number | null;
-			status: string;
-		}>`
-			SELECT draft_key, conversation_id, customer_name, phone, address, items_json,
-				quoted_total, status, order_number, created_at
-			FROM captured_drafts
+		return this.sql<CapturedDraftRow>`
+			SELECT * FROM captured_drafts
 			WHERE status = 'pending' AND created_at >= ${cutoff}
-			ORDER BY created_at DESC LIMIT 30`.map((r) => {
-			const parsed = v.safeParse(capturedDraftItemsSchema, JSON.parse(r.items_json));
-			return {
-				address: r.address,
-				conversationId: r.conversation_id,
-				createdAt: r.created_at,
-				customerName: r.customer_name,
-				draftKey: r.draft_key,
-				items: parsed.success ? parsed.output : [],
-				orderNumber: r.order_number,
-				phone: r.phone,
-				quotedTotal: r.quoted_total,
-				status: r.status,
-			};
-		});
+			ORDER BY created_at DESC`.map(toCapturedDraft);
 	}
 
 	getCapturedDraft(draftKey: string): CapturedDraft | undefined {
-		const row = this.sql<{
-			address: string;
-			conversation_id: string;
-			created_at: number;
-			customer_name: string;
-			draft_key: string;
-			items_json: string;
-			order_number: string | null;
-			phone: string;
-			quoted_total: number | null;
-			status: string;
-		}>`
-			SELECT draft_key, conversation_id, customer_name, phone, address, items_json,
-				quoted_total, status, order_number, created_at
-			FROM captured_drafts WHERE draft_key = ${draftKey} LIMIT 1`[0];
-		if (row === undefined) {
-			return undefined;
-		}
-		const parsed = v.safeParse(capturedDraftItemsSchema, JSON.parse(row.items_json));
-		return {
-			address: row.address,
-			conversationId: row.conversation_id,
-			createdAt: row.created_at,
-			customerName: row.customer_name,
-			draftKey: row.draft_key,
-			items: parsed.success ? parsed.output : [],
-			orderNumber: row.order_number,
-			phone: row.phone,
-			quotedTotal: row.quoted_total,
-			status: row.status,
-		};
+		const [row] = this.sql<CapturedDraftRow>`
+			SELECT * FROM captured_drafts WHERE draft_key = ${draftKey} LIMIT 1`;
+		return row === undefined ? undefined : toCapturedDraft(row);
 	}
 
 	markCapturedDraft(
@@ -541,71 +557,77 @@ export class OrderBridge extends Agent<Env> {
 		return { latestMsgId, messages };
 	}
 
+	// Keeps one pending draft per (chat, phone, quoted total) for orders Mom quoted in
+	// the last day that the DB doesn't already have. Pending drafts the latest read no
+	// longer supports (cancelled, re-quoted, or since entered in the DB) are superseded.
 	private async saveManualDrafts(
 		conversationId: string,
 		customerName: string,
 		catalog: Array<CatalogProduct>,
+		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 	): Promise<void> {
-		const client = botClient(this.env);
 		const byId = new Map(catalog.map((p) => [p.id, p]));
+		const now = Date.now();
+		const keep = new Set<string>();
 		for (const order of orders) {
-			if (order.cancelled || !order.phone || !order.address) {
+			const draft = draftFromOrder(order, messages, byId, now);
+			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
 				continue;
 			}
-			const phone = normalizePhone(order.phone);
-			if (!PHONE_RE.test(phone) || order.address.trim().length < 6) {
-				continue;
-			}
-			const matchedItems: Array<CapturedDraftItem> = [];
-			for (const item of order.items) {
-				if (item.productId === null) {
-					continue;
-				}
-				const prod = byId.get(item.productId);
-				if (prod !== undefined && prod.status === "active") {
-					matchedItems.push({
-						label: prod.name,
-						price: prod.price,
-						productId: prod.id,
-						qty: Math.max(1, item.qty),
-					});
-				}
-			}
-			if (matchedItems.length === 0) {
-				continue;
-			}
-			if (client !== undefined) {
-				const existing = await client.order.getPaginatedOrders
-					.query(
-						{
-							createdAfter: new Date(Date.now() - TWELVE_HOURS_MS),
-							includeAllStatuses: true,
-							page: 1,
-							pageSize: 5,
-							searchTerm: phone,
-						},
-						{ signal: withTimeout() },
-					)
-					.catch(() => undefined);
-				if (
-					existing?.orders.some(
-						(o) => String(o.customerPhone) === phone && o.status !== "cancelled",
-					)
-				) {
-					continue;
-				}
-			}
-			const draftKey = `${conversationId}:${phone}:${matchedItems.map((i) => `${i.productId}x${i.qty}`).join(",")}`;
+			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal}`;
+			const itemsJson = JSON.stringify(draft.items);
+			keep.add(draftKey);
 			void this.sql`
-				INSERT OR IGNORE INTO captured_drafts (
+				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, status, created_at
+					quoted_total, delivery_fee, status, created_at
 				) VALUES (
-					${draftKey}, ${conversationId}, ${customerName}, ${phone}, ${order.address.trim()},
-					${JSON.stringify(matchedItems)}, ${order.quotedTotal}, 'pending', ${Date.now()}
-				)`;
+					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, 'pending', ${now}
+				)
+				ON CONFLICT (draft_key) DO UPDATE SET
+					customer_name = ${customerName},
+					address = ${draft.address},
+					items_json = ${itemsJson},
+					delivery_fee = ${draft.deliveryFee},
+					status = 'pending'
+				WHERE status IN ('pending', 'superseded')`;
 		}
+		const pending = this.sql<{ draft_key: string }>`
+			SELECT draft_key FROM captured_drafts
+			WHERE conversation_id = ${conversationId} AND status = 'pending'`;
+		for (const { draft_key } of pending) {
+			if (!keep.has(draft_key)) {
+				void this
+					.sql`UPDATE captured_drafts SET status = 'superseded' WHERE draft_key = ${draft_key}`;
+			}
+		}
+	}
+
+	// A bot order or an earlier import for this phone in the last 3 days means the
+	// chat's order is already in the DB.
+	private async phoneHasRecentOrder(phone: string, now: number): Promise<boolean> {
+		const client = botClient(this.env);
+		if (client === undefined) {
+			return false;
+		}
+		const existing = await client.order.getPaginatedOrders
+			.query(
+				{
+					createdAfter: new Date(now - SEVENTY_TWO_HOURS_MS),
+					includeAllStatuses: true,
+					page: 1,
+					pageSize: 5,
+					searchTerm: phone,
+				},
+				{ signal: withTimeout() },
+			)
+			.catch(() => undefined);
+		return (
+			existing?.orders.some((o) => String(o.customerPhone) === phone && o.status !== "cancelled") ??
+			false
+		);
 	}
 
 	private async processConversation(input: {
@@ -668,6 +690,7 @@ export class OrderBridge extends Agent<Env> {
 					input.conversationId,
 					input.customerName,
 					input.catalog,
+					messages,
 					orders,
 				);
 			}
