@@ -1,9 +1,11 @@
 import { createOpenAI } from "@ai-sdk/openai";
 import { Agent } from "agents";
 import * as v from "valibot";
+import { normalizePhone, PHONE_RE } from "../cart";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
-import { botClient } from "../store";
+import { TSOGZOLMAA_CONVERSATION_ID } from "../ops";
+import { botClient, withTimeout } from "../store";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -22,6 +24,7 @@ const conversationListSchema = v.looseObject({
 	data: v.array(
 		v.looseObject({
 			id: v.string(),
+			participantName: v.optional(v.nullable(v.string())),
 			updatedTime: v.string(),
 		}),
 	),
@@ -37,9 +40,44 @@ const messageListSchema = v.looseObject({
 			direction: v.picklist(["incoming", "outgoing"]),
 			id: v.string(),
 			message: v.optional(v.string()),
+			senderName: v.optional(v.nullable(v.string())),
+			sentVia: v.optional(v.nullable(v.string())),
 		}),
 	),
 });
+
+const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
+const TWELVE_HOURS_MS = 12 * 60 * 60_000;
+const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
+
+export type CapturedDraftItem = {
+	label: string;
+	price: number;
+	productId: number;
+	qty: number;
+};
+
+export type CapturedDraft = {
+	address: string;
+	conversationId: string;
+	createdAt: number;
+	customerName: string;
+	draftKey: string;
+	items: Array<CapturedDraftItem>;
+	orderNumber: string | null;
+	phone: string;
+	quotedTotal: number | null;
+	status: string;
+};
+
+const capturedDraftItemsSchema = v.array(
+	v.object({
+		label: v.string(),
+		price: v.number(),
+		productId: v.number(),
+		qty: v.number(),
+	}),
+);
 
 const detectMediaType = (buf: Uint8Array): string => {
 	if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -185,6 +223,19 @@ export class OrderBridge extends Agent<Env> {
 				last_order_count INTEGER NOT NULL DEFAULT 0,
 				updated_at INTEGER NOT NULL
 			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS captured_drafts (
+				draft_key TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL,
+				customer_name TEXT NOT NULL,
+				phone TEXT NOT NULL,
+				address TEXT NOT NULL,
+				items_json TEXT NOT NULL,
+				quoted_total INTEGER,
+				status TEXT NOT NULL DEFAULT 'pending',
+				order_number TEXT,
+				created_at INTEGER NOT NULL
+			)`;
 	}
 
 	async tick(): Promise<{
@@ -201,10 +252,7 @@ export class OrderBridge extends Agent<Env> {
 		if (mode !== "shadow" || !accountId) {
 			return { changed: 0, checked: 0, errors: 0, extracted: 0, skipped: "disabled" };
 		}
-		if (accountIds(this.env).includes(accountId)) {
-			log({ event: "bridge_tick", ms: Date.now() - startedAt, skipped: "managed_by_bot" });
-			return { changed: 0, checked: 0, errors: 0, extracted: 0, skipped: "managed_by_bot" };
-		}
+		const managedByBot = accountIds(this.env).includes(accountId);
 
 		let watermark = this.getMeta("watermark");
 		if (watermark === null) {
@@ -213,7 +261,9 @@ export class OrderBridge extends Agent<Env> {
 		}
 		const watermarkMs = Date.parse(watermark);
 
-		const conversations = await this.listChangedConversations(accountId, watermarkMs);
+		const conversations = (await this.listChangedConversations(accountId, watermarkMs)).filter(
+			(c) => c.id !== TSOGZOLMAA_CONVERSATION_ID,
+		);
 		let checked = 0;
 		let extracted = 0;
 		let changed = 0;
@@ -229,6 +279,8 @@ export class OrderBridge extends Agent<Env> {
 						accountId,
 						catalog,
 						conversationId: conv.id,
+						customerName: conv.participantName?.trim() || "Хэрэглэгч",
+						managedByBot,
 						model,
 						modelId,
 						updatedTime: conv.updatedTime,
@@ -265,6 +317,86 @@ export class OrderBridge extends Agent<Env> {
 			watermark,
 		});
 		return { changed, checked, errors, extracted, watermark };
+	}
+
+	listCapturedDrafts(): Array<CapturedDraft> {
+		const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS;
+		return this.sql<{
+			address: string;
+			conversation_id: string;
+			created_at: number;
+			customer_name: string;
+			draft_key: string;
+			items_json: string;
+			order_number: string | null;
+			phone: string;
+			quoted_total: number | null;
+			status: string;
+		}>`
+			SELECT draft_key, conversation_id, customer_name, phone, address, items_json,
+				quoted_total, status, order_number, created_at
+			FROM captured_drafts
+			WHERE status = 'pending' AND created_at >= ${cutoff}
+			ORDER BY created_at DESC LIMIT 30`.map((r) => {
+			const parsed = v.safeParse(capturedDraftItemsSchema, JSON.parse(r.items_json));
+			return {
+				address: r.address,
+				conversationId: r.conversation_id,
+				createdAt: r.created_at,
+				customerName: r.customer_name,
+				draftKey: r.draft_key,
+				items: parsed.success ? parsed.output : [],
+				orderNumber: r.order_number,
+				phone: r.phone,
+				quotedTotal: r.quoted_total,
+				status: r.status,
+			};
+		});
+	}
+
+	getCapturedDraft(draftKey: string): CapturedDraft | undefined {
+		const row = this.sql<{
+			address: string;
+			conversation_id: string;
+			created_at: number;
+			customer_name: string;
+			draft_key: string;
+			items_json: string;
+			order_number: string | null;
+			phone: string;
+			quoted_total: number | null;
+			status: string;
+		}>`
+			SELECT draft_key, conversation_id, customer_name, phone, address, items_json,
+				quoted_total, status, order_number, created_at
+			FROM captured_drafts WHERE draft_key = ${draftKey} LIMIT 1`[0];
+		if (row === undefined) {
+			return undefined;
+		}
+		const parsed = v.safeParse(capturedDraftItemsSchema, JSON.parse(row.items_json));
+		return {
+			address: row.address,
+			conversationId: row.conversation_id,
+			createdAt: row.created_at,
+			customerName: row.customer_name,
+			draftKey: row.draft_key,
+			items: parsed.success ? parsed.output : [],
+			orderNumber: row.order_number,
+			phone: row.phone,
+			quotedTotal: row.quoted_total,
+			status: row.status,
+		};
+	}
+
+	markCapturedDraft(
+		draftKey: string,
+		status: "dismissed" | "imported",
+		orderNumber?: string,
+	): void {
+		void this.sql`
+			UPDATE captured_drafts
+			SET status = ${status}, order_number = COALESCE(${orderNumber ?? null}, order_number)
+			WHERE draft_key = ${draftKey}`;
 	}
 
 	adminStatus() {
@@ -345,7 +477,8 @@ export class OrderBridge extends Agent<Env> {
 	private async fetchChatMessages(
 		accountId: string,
 		conversationId: string,
-	): Promise<{ latestMsgId: string | null; messages: Array<ChatMessage> }> {
+		requireRecentHuman: boolean,
+	): Promise<{ latestMsgId: string | null; messages: Array<ChatMessage>; skippedHuman?: boolean }> {
 		const url =
 			`${zernioBaseUrl(this.env)}/v1/inbox/conversations/${encodeURIComponent(conversationId)}/messages` +
 			`?accountId=${encodeURIComponent(accountId)}&sortOrder=desc&limit=100`;
@@ -360,6 +493,22 @@ export class OrderBridge extends Agent<Env> {
 		const sorted = parsed.messages.toSorted(
 			(a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
 		);
+		const latestMsgId = sorted.at(-1)?.id ?? null;
+		if (requireRecentHuman) {
+			const cutoff = Date.now() - TWELVE_HOURS_MS;
+			const hasHuman = sorted.some((m) => {
+				if (m.direction !== "outgoing" || Date.parse(m.createdAt) < cutoff) {
+					return false;
+				}
+				if (m.message && META_AUTO_GREET_RE.test(m.message)) {
+					return false;
+				}
+				return m.sentVia === "human" || (m.sentVia === null && m.senderName === "You");
+			});
+			if (!hasHuman) {
+				return { latestMsgId, messages: [], skippedHuman: true };
+			}
+		}
 		// Keep the newest MAX_PHOTOS_PER_CHAT non-sticker images so long repeat-buyer
 		// threads never spend their photo budget on old months and miss today's receipt.
 		const photoCandidates: Array<{ msgIndex: number; url: string }> = [];
@@ -389,13 +538,82 @@ export class OrderBridge extends Agent<Env> {
 			photos: photosByMsg.get(msgIndex) ?? [],
 			text: (m.message ?? "").trim(),
 		}));
-		return { latestMsgId: sorted.at(-1)?.id ?? null, messages };
+		return { latestMsgId, messages };
+	}
+
+	private async saveManualDrafts(
+		conversationId: string,
+		customerName: string,
+		catalog: Array<CatalogProduct>,
+		orders: Array<ExtractedOrder>,
+	): Promise<void> {
+		const client = botClient(this.env);
+		const byId = new Map(catalog.map((p) => [p.id, p]));
+		for (const order of orders) {
+			if (order.cancelled || !order.phone || !order.address) {
+				continue;
+			}
+			const phone = normalizePhone(order.phone);
+			if (!PHONE_RE.test(phone) || order.address.trim().length < 6) {
+				continue;
+			}
+			const matchedItems: Array<CapturedDraftItem> = [];
+			for (const item of order.items) {
+				if (item.productId === null) {
+					continue;
+				}
+				const prod = byId.get(item.productId);
+				if (prod !== undefined && prod.status === "active") {
+					matchedItems.push({
+						label: prod.name,
+						price: prod.price,
+						productId: prod.id,
+						qty: Math.max(1, item.qty),
+					});
+				}
+			}
+			if (matchedItems.length === 0) {
+				continue;
+			}
+			if (client !== undefined) {
+				const existing = await client.order.getPaginatedOrders
+					.query(
+						{
+							createdAfter: new Date(Date.now() - TWELVE_HOURS_MS),
+							includeAllStatuses: true,
+							page: 1,
+							pageSize: 5,
+							searchTerm: phone,
+						},
+						{ signal: withTimeout() },
+					)
+					.catch(() => undefined);
+				if (
+					existing?.orders.some(
+						(o) => String(o.customerPhone) === phone && o.status !== "cancelled",
+					)
+				) {
+					continue;
+				}
+			}
+			const draftKey = `${conversationId}:${phone}:${matchedItems.map((i) => `${i.productId}x${i.qty}`).join(",")}`;
+			void this.sql`
+				INSERT OR IGNORE INTO captured_drafts (
+					draft_key, conversation_id, customer_name, phone, address, items_json,
+					quoted_total, status, created_at
+				) VALUES (
+					${draftKey}, ${conversationId}, ${customerName}, ${phone}, ${order.address.trim()},
+					${JSON.stringify(matchedItems)}, ${order.quotedTotal}, 'pending', ${Date.now()}
+				)`;
+		}
 	}
 
 	private async processConversation(input: {
 		accountId: string;
 		catalog: Array<CatalogProduct>;
 		conversationId: string;
+		customerName: string;
+		managedByBot: boolean;
 		model: ReturnType<typeof createBridgeModel>["model"];
 		modelId: string;
 		updatedTime: string;
@@ -407,11 +625,16 @@ export class OrderBridge extends Agent<Env> {
 			SELECT last_msg_id, last_order_hash FROM bridge_chats
 			WHERE conversation_id = ${input.conversationId}`;
 
-		const { latestMsgId, messages } = await this.fetchChatMessages(
+		const { latestMsgId, messages, skippedHuman } = await this.fetchChatMessages(
 			input.accountId,
 			input.conversationId,
+			input.managedByBot,
 		);
-		if (messages.length === 0 || (latestMsgId !== null && prev?.last_msg_id === latestMsgId)) {
+		if (
+			skippedHuman ||
+			messages.length === 0 ||
+			(latestMsgId !== null && prev?.last_msg_id === latestMsgId)
+		) {
 			return { changed: false, extracted: false };
 		}
 
@@ -440,6 +663,14 @@ export class OrderBridge extends Agent<Env> {
 				updated_at = ${now}`;
 
 		if (changed) {
+			if (input.managedByBot) {
+				await this.saveManualDrafts(
+					input.conversationId,
+					input.customerName,
+					input.catalog,
+					orders,
+				);
+			}
 			log({
 				conversation: input.conversationId,
 				event: "bridge_shadow",

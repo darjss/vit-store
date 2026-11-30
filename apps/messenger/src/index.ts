@@ -2,6 +2,7 @@ import { getAgentByName } from "agents";
 import * as v from "valibot";
 import type { Admin } from "./admin/admin";
 import { telegramUpdateSchema } from "./admin/telegram";
+import { handleCourierRoute } from "./courier";
 import type { Env } from "./env";
 import { errorFields, logError } from "./log";
 
@@ -119,6 +120,9 @@ export default {
 		}
 		if (request.method === "GET" && url.pathname === "/health") {
 			return Response.json({ ok: true, worker: "vit-store-messenger" });
+		}
+		if (url.pathname === "/courier" || url.pathname === "/courier/action") {
+			return handleCourierRoute(request, env, url);
 		}
 		if (url.pathname.startsWith("/admin/conversations")) {
 			return adminRoute(request, env, url);

@@ -345,38 +345,74 @@ export const typing = async (
 	}
 };
 
+const adCreativeSchema = v.looseObject({
+	creativeId: v.optional(v.string()),
+	effectiveObjectStoryId: v.optional(v.string()),
+	id: v.optional(v.string()),
+	name: v.optional(v.string()),
+});
+
+const adEntrySchema = v.looseObject({
+	creative: v.optional(v.nullable(adCreativeSchema)),
+	name: v.string(),
+	platformAdId: v.string(),
+});
+
 const adTreeSchema = v.looseObject({
 	campaigns: v.array(
 		v.looseObject({
 			adSets: v.array(
 				v.looseObject({
-					ads: v.array(v.looseObject({ name: v.string(), platformAdId: v.string() })),
+					ads: v.array(adEntrySchema),
 				}),
 			),
 		}),
 	),
 });
 
-// Ads name the products they advertise with `#p<id>` tags ("x-receipt #p6994"),
-// so a chat opened from an ad can lead with that product. The tree search
-// takes an exact platform ad id.
-export const adProductIds = async (env: Env, adId: string) => {
-	const response = await fetch(
-		`${zernioBaseUrl(env)}/v1/ads/tree?search=${encodeURIComponent(adId)}`,
-		{
-			headers: { authorization: `Bearer ${env.ZERNIO_API_KEY}` },
-			// The customer is waiting on this turn.
-			signal: AbortSignal.timeout(5000),
-		},
-	);
+const fetchAdTree = async (env: Env, search?: string) => {
+	const query = search ? `?search=${encodeURIComponent(search)}` : "";
+	const response = await fetch(`${zernioBaseUrl(env)}/v1/ads/tree${query}`, {
+		headers: { authorization: `Bearer ${env.ZERNIO_API_KEY}` },
+		// The customer is waiting on this turn.
+		signal: AbortSignal.timeout(5000),
+	});
 	if (!response.ok) {
 		throw new Error(`Zernio ad lookup failed: ${response.status}`);
 	}
 	const tree = v.parse(adTreeSchema, await response.json());
-	const name =
-		tree.campaigns
-			.flatMap((c) => c.adSets)
-			.flatMap((s) => s.ads)
-			.find((ad) => ad.platformAdId === adId)?.name ?? "";
-	return [...name.matchAll(/#p(\d+)/g)].map((m) => Number(m[1]));
+	return tree.campaigns.flatMap((c) => c.adSets).flatMap((s) => s.ads);
+};
+
+const matchesAdId = (ad: v.InferOutput<typeof adEntrySchema>, adId: string): boolean => {
+	if (ad.platformAdId === adId) {
+		return true;
+	}
+	const creative = ad.creative;
+	if (!creative) {
+		return false;
+	}
+	return (
+		creative.id === adId ||
+		creative.creativeId === adId ||
+		creative.effectiveObjectStoryId === adId ||
+		(creative.effectiveObjectStoryId?.endsWith(`_${adId}`) ?? false)
+	);
+};
+
+// Ads name the products they advertise with `#p<id>` tags ("x-receipt #p6994"),
+// so a chat opened from an ad can lead with that product. Check platformAdId
+// first via filtered search, then fall back to the full tree for creative/post IDs.
+export const adProductIds = async (env: Env, adId: string) => {
+	let ads = await fetchAdTree(env, adId);
+	let match = ads.find((ad) => matchesAdId(ad, adId));
+	if (match === undefined) {
+		ads = await fetchAdTree(env);
+		match = ads.find((ad) => matchesAdId(ad, adId));
+	}
+	if (match === undefined) {
+		return [];
+	}
+	const text = `${match.name} ${match.creative?.name ?? ""}`;
+	return [...new Set([...text.matchAll(/#p(\d+)/g)].map((m) => Number(m[1])))];
 };
