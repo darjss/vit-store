@@ -6,6 +6,8 @@ import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { PACKER_CONVERSATION_ID } from "../ops";
 import { botClient, withTimeout } from "../store";
+import { sendTelegramOpsNote } from "../telegram";
+import { draftButtons, formatDraftCard } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -220,56 +222,10 @@ const downloadPhoto = async (
 	}
 };
 
-const sendShadowTelegram = async (
-	env: Env,
-	conversationId: string,
-	orders: Array<ExtractedOrder>,
-): Promise<void> => {
-	if (env.BRIDGE_SHADOW_TELEGRAM !== "true") {
-		return;
-	}
-	const token = env.TELEGRAM_ADMIN_BOT_TOKEN;
-	const chatIds = (env.TELEGRAM_ADMIN_CHAT_ID ?? "")
-		.split(",")
-		.map((id) => id.trim())
-		.filter((id) => id.length > 0);
-	if (!token || chatIds.length === 0) {
-		return;
-	}
-	const base = (env.TELEGRAM_API_BASE ?? "https://api.telegram.org").replace(/\/+$/, "");
-	const lines = [
-		`[bridge shadow] ${conversationId} · ${orders.length} order(s)`,
-		...orders.map((o, idx) => {
-			const items = o.items.map((i) => `${i.productId ?? "?"}×${i.qty} ${i.label}`).join(", ");
-			const paymentFlag = o.paymentSent
-				? "paid"
-				: o.paidAmount !== null
-					? `partial ${o.paidAmount.toLocaleString()}₮`
-					: "unpaid";
-			const flags = [
-				o.quotedTotal !== null ? `${o.quotedTotal.toLocaleString()}₮` : "no quote",
-				paymentFlag,
-				...(o.pickup ? ["pickup"] : []),
-				...(o.cancelled ? ["cancelled"] : []),
-			].join(" · ");
-			return `#${idx + 1} (${flags}) — ${items}`;
-		}),
-	];
-	await Promise.allSettled(
-		chatIds.map((chatId) =>
-			fetch(`${base}/bot${encodeURIComponent(token)}/sendMessage`, {
-				body: JSON.stringify({ chat_id: chatId, text: lines.join("\n") }),
-				headers: { "content-type": "application/json" },
-				method: "POST",
-				signal: AbortSignal.timeout(10_000),
-			}),
-		),
-	);
-};
-
-// Polls the human-answered Facebook page on a 5-minute cron, runs extractOrders
-// over changed chats, and logs shadow decisions to Axiom with zero DB writes or
-// customer messages. Automatically stops if the page joins ZERNIO_ACCOUNT_IDS.
+// Polls Mom's Facebook page on a 5-minute cron and runs extractOrders over chats
+// she answered by hand. Each fresh order becomes a pending draft, posted to the
+// admin Telegram chat as a card. A ✅ tap there, or in /courier, creates the DB
+// order. Nothing is written to the DB and no customer is messaged without a tap.
 export class OrderBridge extends Agent<Env> {
 	private catalogCache?: { at: number; products: Array<CatalogProduct> };
 
@@ -300,12 +256,22 @@ export class OrderBridge extends Agent<Env> {
 				status TEXT NOT NULL DEFAULT 'pending',
 				order_number TEXT,
 				created_at INTEGER NOT NULL,
-				delivery_fee INTEGER
+				delivery_fee INTEGER,
+				decided_at INTEGER,
+				notified_card TEXT
 			)`;
-		// The first captured_drafts shipped without delivery_fee.
-		const columns = this.sql<{ name: string }>`PRAGMA table_info(captured_drafts)`;
-		if (!columns.some((c) => c.name === "delivery_fee")) {
+		// Columns added after captured_drafts first shipped.
+		const columns = new Set(
+			this.sql<{ name: string }>`PRAGMA table_info(captured_drafts)`.map((c) => c.name),
+		);
+		if (!columns.has("delivery_fee")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN delivery_fee INTEGER`;
+		}
+		if (!columns.has("decided_at")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN decided_at INTEGER`;
+		}
+		if (!columns.has("notified_card")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN notified_card TEXT`;
 		}
 	}
 
@@ -320,7 +286,7 @@ export class OrderBridge extends Agent<Env> {
 		const startedAt = Date.now();
 		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
 		const accountId = this.env.BRIDGE_ACCOUNT_ID?.trim() ?? "";
-		if (mode !== "shadow" || !accountId) {
+		if (mode !== "drafts" || !accountId) {
 			return { changed: 0, checked: 0, errors: 0, extracted: 0, skipped: "disabled" };
 		}
 		const managedByBot = accountIds(this.env).includes(accountId);
@@ -404,14 +370,28 @@ export class OrderBridge extends Agent<Env> {
 		return row === undefined ? undefined : toCapturedDraft(row);
 	}
 
+	// Takes a pending draft for import. The DO runs this without awaiting, so two
+	// taps can't both get it.
+	claimCapturedDraft(draftKey: string): CapturedDraft | undefined {
+		const draft = this.getCapturedDraft(draftKey);
+		if (draft?.status !== "pending") {
+			return undefined;
+		}
+		void this.sql`UPDATE captured_drafts SET status = 'importing' WHERE draft_key = ${draftKey}`;
+		return draft;
+	}
+
 	markCapturedDraft(
 		draftKey: string,
-		status: "dismissed" | "imported",
+		status: "dismissed" | "imported" | "pending",
 		orderNumber?: string,
 	): void {
+		const decidedAt = status === "pending" ? null : Date.now();
 		void this.sql`
 			UPDATE captured_drafts
-			SET status = ${status}, order_number = COALESCE(${orderNumber ?? null}, order_number)
+			SET status = ${status},
+				order_number = COALESCE(${orderNumber ?? null}, order_number),
+				decided_at = ${decidedAt}
 			WHERE draft_key = ${draftKey}`;
 	}
 
@@ -494,6 +474,7 @@ export class OrderBridge extends Agent<Env> {
 		accountId: string,
 		conversationId: string,
 		requireRecentHuman: boolean,
+		since: number,
 	): Promise<{ latestMsgId: string | null; messages: Array<ChatMessage>; skippedHuman?: boolean }> {
 		const url =
 			`${zernioBaseUrl(this.env)}/v1/inbox/conversations/${encodeURIComponent(conversationId)}/messages` +
@@ -506,10 +487,11 @@ export class OrderBridge extends Agent<Env> {
 			throw new Error(`Zernio list messages failed: ${res.status}`);
 		}
 		const parsed = v.parse(messageListSchema, await res.json());
-		const sorted = parsed.messages.toSorted(
+		const all = parsed.messages.toSorted(
 			(a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
 		);
-		const latestMsgId = sorted.at(-1)?.id ?? null;
+		const latestMsgId = all.at(-1)?.id ?? null;
+		const sorted = all.filter((m) => Date.parse(m.createdAt) > since);
 		if (requireRecentHuman) {
 			const cutoff = Date.now() - TWELVE_HOURS_MS;
 			const hasHuman = sorted.some((m) => {
@@ -593,6 +575,7 @@ export class OrderBridge extends Agent<Env> {
 					delivery_fee = ${draft.deliveryFee},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
+			await this.postDraftCard(draftKey, { ...draft, customerName });
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -602,6 +585,28 @@ export class OrderBridge extends Agent<Env> {
 				void this
 					.sql`UPDATE captured_drafts SET status = 'superseded' WHERE draft_key = ${draft_key}`;
 			}
+		}
+	}
+
+	// Posts the ✅ / ❌ card once per pending draft, and again only when its
+	// contents change. A failed send leaves notified_card empty, so the next
+	// change retries it.
+	private async postDraftCard(
+		draftKey: string,
+		draft: Parameters<typeof formatDraftCard>[0],
+	): Promise<void> {
+		const [row] = this.sql<{ notified_card: string | null; status: string }>`
+			SELECT status, notified_card FROM captured_drafts WHERE draft_key = ${draftKey}`;
+		const card = formatDraftCard(draft);
+		if (row?.status !== "pending" || row.notified_card === card) {
+			return;
+		}
+		const res = await sendTelegramOpsNote(this.env, card, draftButtons(draftKey)).catch(
+			() => undefined,
+		);
+		if (res?.ok) {
+			void this
+				.sql`UPDATE captured_drafts SET notified_card = ${card} WHERE draft_key = ${draftKey}`;
 		}
 	}
 
@@ -630,6 +635,16 @@ export class OrderBridge extends Agent<Env> {
 		);
 	}
 
+	// The model reads only the last 3 days, and nothing from before the chat's
+	// latest import or dismissal, so items from older orders in long chats don't
+	// get merged into a new draft.
+	private extractSince(conversationId: string): number {
+		const [row] = this.sql<{ at: number | null }>`
+			SELECT MAX(decided_at) AS at FROM captured_drafts
+			WHERE conversation_id = ${conversationId} AND status IN ('imported', 'dismissed')`;
+		return Math.max(Date.now() - SEVENTY_TWO_HOURS_MS, row?.at ?? 0);
+	}
+
 	private async processConversation(input: {
 		accountId: string;
 		catalog: Array<CatalogProduct>;
@@ -651,6 +666,7 @@ export class OrderBridge extends Agent<Env> {
 			input.accountId,
 			input.conversationId,
 			input.managedByBot,
+			this.extractSince(input.conversationId),
 		);
 		if (
 			skippedHuman ||
@@ -707,7 +723,6 @@ export class OrderBridge extends Agent<Env> {
 				tokens_in: usage.inputTokens ?? 0,
 				tokens_out: usage.outputTokens ?? 0,
 			});
-			await sendShadowTelegram(this.env, input.conversationId, orders);
 		}
 		return { changed, extracted: true };
 	}
