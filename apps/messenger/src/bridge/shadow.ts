@@ -6,8 +6,7 @@ import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { PACKER_CONVERSATION_ID } from "../ops";
 import { botClient, withTimeout } from "../store";
-import { sendTelegramOpsNote } from "../telegram";
-import { draftButtons, formatDraftCard } from "./drafts";
+import { createDraftOrder, draftCatalogTotal } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -223,9 +222,10 @@ const downloadPhoto = async (
 };
 
 // Polls Mom's Facebook page on a 5-minute cron and runs extractOrders over chats
-// she answered by hand. Each fresh order becomes a pending draft, posted to the
-// admin Telegram chat as a card. A ✅ tap there, or in /courier, creates the DB
-// order. Nothing is written to the DB and no customer is messaged without a tap.
+// she answered by hand. Each fresh order becomes a draft. Drafts whose catalog
+// total matches Mom's quote go straight into the DB, recorded as already sent to
+// Packer because Mom forwards those herself. The rest wait in /courier. No
+// customer is ever messaged from here.
 export class OrderBridge extends Agent<Env> {
 	private catalogCache?: { at: number; products: Array<CatalogProduct> };
 
@@ -257,8 +257,7 @@ export class OrderBridge extends Agent<Env> {
 				order_number TEXT,
 				created_at INTEGER NOT NULL,
 				delivery_fee INTEGER,
-				decided_at INTEGER,
-				notified_card TEXT
+				decided_at INTEGER
 			)`;
 		// Columns added after captured_drafts first shipped.
 		const columns = new Set(
@@ -269,9 +268,6 @@ export class OrderBridge extends Agent<Env> {
 		}
 		if (!columns.has("decided_at")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN decided_at INTEGER`;
-		}
-		if (!columns.has("notified_card")) {
-			void this.sql`ALTER TABLE captured_drafts ADD COLUMN notified_card TEXT`;
 		}
 	}
 
@@ -575,7 +571,7 @@ export class OrderBridge extends Agent<Env> {
 					delivery_fee = ${draft.deliveryFee},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
-			await this.postDraftCard(draftKey, { ...draft, customerName });
+			await this.autoImport(draftKey);
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -588,25 +584,34 @@ export class OrderBridge extends Agent<Env> {
 		}
 	}
 
-	// Posts the ✅ / ❌ card once per pending draft, and again only when its
-	// contents change. A failed send leaves notified_card empty, so the next
-	// change retries it.
-	private async postDraftCard(
-		draftKey: string,
-		draft: Parameters<typeof formatDraftCard>[0],
-	): Promise<void> {
-		const [row] = this.sql<{ notified_card: string | null; status: string }>`
-			SELECT status, notified_card FROM captured_drafts WHERE draft_key = ${draftKey}`;
-		const card = formatDraftCard(draft);
-		if (row?.status !== "pending" || row.notified_card === card) {
+	// Puts the draft in the DB with nobody tapping anything, but only when the
+	// catalog total equals the total Mom typed. A wrong item, a wrong quantity or
+	// an old order mixed in almost never lands on her exact number. Other drafts
+	// stay pending in /courier. A failed import stays pending and retries when
+	// the chat changes.
+	private async autoImport(draftKey: string): Promise<void> {
+		const draft = this.getCapturedDraft(draftKey);
+		if (draft?.status !== "pending") {
 			return;
 		}
-		const res = await sendTelegramOpsNote(this.env, card, draftButtons(draftKey)).catch(
-			() => undefined,
-		);
-		if (res?.ok) {
-			void this
-				.sql`UPDATE captured_drafts SET notified_card = ${card} WHERE draft_key = ${draftKey}`;
+		const catalogTotal = draftCatalogTotal(draft);
+		const fields = {
+			catalog_total: catalogTotal,
+			conversation: draft.conversationId,
+			event: "bridge_draft" as const,
+			quoted_total: draft.quotedTotal,
+		};
+		if (draft.quotedTotal !== catalogTotal || this.claimCapturedDraft(draftKey) === undefined) {
+			log({ ...fields, outcome: "total_mismatch" });
+			return;
+		}
+		try {
+			const orderNumber = await createDraftOrder(this.env, draft, "auto");
+			this.markCapturedDraft(draftKey, "imported", orderNumber);
+			log({ ...fields, order_number: orderNumber, outcome: "auto_imported" });
+		} catch (error) {
+			this.markCapturedDraft(draftKey, "pending");
+			logError({ ...fields, error: errorFields(error), outcome: "error" });
 		}
 	}
 

@@ -112,7 +112,10 @@ const buildOrderViews = async (env: Env) => {
 		bridge.listCapturedDrafts(),
 	]);
 
-	const seqByOrder = new Map(dispatched.map((d) => [d.orderNumber, d.seq]));
+	// seq 0 marks hand orders Mom forwarded herself, which have no packer number.
+	const seqByOrder = new Map(
+		dispatched.filter((d) => d.seq > 0).map((d) => [d.orderNumber, d.seq]),
+	);
 	const markByOrder = new Map(marks.map((m) => [m.orderNumber, { note: m.note, state: m.state }]));
 
 	const deliveries: Array<CourierOrderView> = todayOrders
