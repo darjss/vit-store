@@ -4,13 +4,6 @@ import {
 	parseTelegramCallbackData,
 	TELEGRAM_CALLBACK_ACTIONS,
 } from "@vit/api/lib/integrations/admin-notifications/telegram-callback-data";
-import {
-	DRAFT_DISMISS_PREFIX,
-	DRAFT_IMPORT_PREFIX,
-	type DraftActionResult,
-	dismissCapturedDraft,
-	importCapturedDraft,
-} from "../bridge/drafts";
 import type { Env } from "../env";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
 import { shipAllPaidPendingOrders } from "./ship-paid-orders";
@@ -186,45 +179,6 @@ const handleOpsCallback = async (
 	return false;
 };
 
-// ✅ / ❌ on an OrderBridge draft card.
-const handleDraftCallback = async (
-	env: Env,
-	api: Api,
-	query: TelegramCallbackQuery,
-	data: string,
-): Promise<boolean> => {
-	const importing = data.startsWith(DRAFT_IMPORT_PREFIX);
-	if (!importing && !data.startsWith(DRAFT_DISMISS_PREFIX)) {
-		return false;
-	}
-	const message = query.message;
-	if (message === undefined) {
-		return true;
-	}
-	const draftKey = data.slice(importing ? DRAFT_IMPORT_PREFIX.length : DRAFT_DISMISS_PREFIX.length);
-	const chatId = message.chat.id;
-	// A failed import puts the draft back to pending, so its buttons stay for a retry.
-	let res: DraftActionResult;
-	try {
-		res = importing
-			? await importCapturedDraft(env, draftKey)
-			: await dismissCapturedDraft(env, draftKey);
-	} catch (error) {
-		res = {
-			message: `Бүртгэж чадсангүй, дахин дарна уу: ${error instanceof Error ? error.message : "алдаа"}`,
-			ok: false,
-			retry: true,
-		};
-	}
-	if (!res.retry) {
-		await clearInlineButtons(api, chatId, message.message_id).catch(() => {});
-	}
-	await api.sendMessage(chatId, `${res.ok ? "✅" : "⚠️"} ${res.message}`, {
-		reply_parameters: { allow_sending_without_reply: true, message_id: message.message_id },
-	});
-	return true;
-};
-
 export const handleTelegramCallback = async (
 	env: Env,
 	deps: CallbackDeps,
@@ -253,9 +207,6 @@ export const handleTelegramCallback = async (
 		return;
 	}
 	if (await handleOpsCallback(env, api, query.message.chat.id, query.message.message_id, data)) {
-		return;
-	}
-	if (await handleDraftCallback(env, api, query, data)) {
 		return;
 	}
 
