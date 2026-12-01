@@ -1,12 +1,13 @@
 import { getAgentByName } from "agents";
 import * as v from "valibot";
 
+import { dismissCapturedDraft, importCapturedDraft } from "./bridge/drafts";
 import { isCountrysideAddress } from "./cart";
 import { type CourierOrderView, type CourierTab, renderCourierPage } from "./courier-html";
 import type { Env } from "./env";
 import { errorFields, log, logError } from "./log";
 import { fetchRecentOrders, fetchTodayOrders, ubClock } from "./ops";
-import { botClient, storeClient, withTimeout } from "./store";
+import { botClient, withTimeout } from "./store";
 
 const COOKIE_NAME = "vit_courier";
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
@@ -247,45 +248,6 @@ const handleMarkPaidAction = async (
 	};
 };
 
-const handleImportDraftAction = async (
-	env: Env,
-	draftKey: string,
-): Promise<{ message: string; ok: boolean }> => {
-	const bridge = await getAgentByName(env.OrderBridge, "default");
-	const draft = await bridge.getCapturedDraft(draftKey);
-	if (draft === undefined || draft.status !== "pending") {
-		return { message: "Ноорог олдсонгүй", ok: false };
-	}
-	const countryside = isCountrysideAddress(draft.address);
-	const created = await storeClient(env).order.addOrder.mutate(
-		{
-			address: draft.address,
-			payAfterDelivery: !countryside,
-			paymentProvider: "transfer",
-			phoneNumber: draft.phone,
-			products: draft.items.map((i) => ({ productId: i.productId, quantity: i.qty })),
-		},
-		{ signal: withTimeout() },
-	);
-	await bridge.markCapturedDraft(draftKey, "imported", created.orderNumber);
-	const ingress = await getAgentByName(env.Ingress, "default");
-	const resolved = await ingress.resolveThread(draft.conversationId);
-	if (resolved.threadId !== undefined) {
-		await ingress.recordOrderThread({
-			orderNumber: created.orderNumber,
-			phone: draft.phone,
-			threadId: resolved.threadId,
-		});
-	}
-	log({
-		action: "draft_imported",
-		event: "courier_action",
-		order_number: created.orderNumber,
-		thread: resolved.threadId,
-	});
-	return { message: `№${created.orderNumber} бүртгэлээ`, ok: true };
-};
-
 const runAction = async (
 	env: Env,
 	input: v.InferOutput<typeof actionSchema>,
@@ -318,13 +280,10 @@ const runAction = async (
 		});
 	}
 	if (input.action === "import_draft" && input.draftKey) {
-		return handleImportDraftAction(env, input.draftKey);
+		return importCapturedDraft(env, input.draftKey);
 	}
 	if (input.action === "dismiss_draft" && input.draftKey) {
-		const bridge = await getAgentByName(env.OrderBridge, "default");
-		await bridge.markCapturedDraft(input.draftKey, "dismissed");
-		log({ action: "draft_dismissed", event: "courier_action", order_number: input.draftKey });
-		return { message: "Алгаслаа", ok: true };
+		return dismissCapturedDraft(env, input.draftKey);
 	}
 	return { message: "Мэдээлэл дутуу", ok: false };
 };

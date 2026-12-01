@@ -1,3 +1,4 @@
+import { draftCatalogTotal } from "./bridge/drafts";
 import type { CapturedDraft } from "./bridge/shadow";
 import { cardTitle, mnt } from "./copy";
 import type { DispatchableOrder } from "./ops";
@@ -127,8 +128,7 @@ const renderDraftCard = (draft: CapturedDraft): string => {
 		.join("");
 	const quoteHtml =
 		draft.quotedTotal === null ? "" : ` · Чатад хэлсэн: ${esc(mnt(draft.quotedTotal))}`;
-	const catalogTotal =
-		draft.items.reduce((sum, i) => sum + i.price * i.qty, 0) + (draft.deliveryFee ?? 0);
+	const catalogTotal = draftCatalogTotal(draft);
 	const mismatchHtml =
 		draft.quotedTotal !== null && draft.quotedTotal !== catalogTotal
 			? `<span class="badge warn">Каталог ${esc(mnt(catalogTotal))}</span>`

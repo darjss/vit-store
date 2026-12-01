@@ -72,7 +72,7 @@ Return every confirmed order in the chat. An order is confirmed when all three h
 2. The customer gave a delivery address, or clearly chose pick-up.
 3. The admin agreed to take the order: either replied after phone and address were given (said za/ok/болсон, scheduled delivery, quoted a total, or sent bank details), OR agreed beforehand by asking for the customer's address and phone ("hayag utsaa uldeegeerei") and the customer then provided both.
 
-Questions, price checks, and chats where phone or address/pick-up is missing are not orders. Return {"orders": []} for them. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents.
+Questions, price checks, and chats where phone or address/pick-up is missing are not orders. Return {"orders": []} for them. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents. Swapping or returning a product from an earlier order is not a new order.
 
 Fields:
 - confirmedAtMsg: the message number of the first admin agreement after phone and address are both in the chat. If the admin agreed beforehand (e.g. asked for address and phone) and never sent a text reply after both were given, use the customer message that completed phone and address.
