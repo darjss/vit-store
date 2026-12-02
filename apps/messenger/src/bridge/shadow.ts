@@ -6,6 +6,7 @@ import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { TSOGZOLMAA_CONVERSATION_ID } from "../ops";
 import { botClient, withTimeout } from "../store";
+import { createDraftOrder, draftCatalogTotal, draftMatchesQuote } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -47,6 +48,7 @@ const messageListSchema = v.looseObject({
 });
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
+const CLAIM_STALE_MS = 2 * 60_000;
 const TWELVE_HOURS_MS = 12 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
@@ -68,6 +70,7 @@ export type CapturedDraft = {
 	draftKey: string;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
+	paymentSent: boolean;
 	phone: string;
 	quotedTotal: number | null;
 	status: string;
@@ -91,6 +94,7 @@ type CapturedDraftRow = {
 	draft_key: string;
 	items_json: string;
 	order_number: string | null;
+	payment_sent: number | null;
 	phone: string;
 	quoted_total: number | null;
 	status: string;
@@ -107,6 +111,7 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 		draftKey: r.draft_key,
 		items: parsed.success ? parsed.output : [],
 		orderNumber: r.order_number,
+		paymentSent: r.payment_sent === 1,
 		phone: r.phone,
 		quotedTotal: r.quoted_total,
 		status: r.status,
@@ -141,7 +146,14 @@ const draftFromOrder = (
 	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
 		return null;
 	}
-	return { address, deliveryFee: order.deliveryFee, items, phone, quotedTotal: order.quotedTotal };
+	return {
+		address,
+		deliveryFee: order.deliveryFee,
+		items,
+		paymentSent: order.paymentSent,
+		phone,
+		quotedTotal: order.quotedTotal,
+	};
 };
 
 const detectMediaType = (buf: Uint8Array): string => {
@@ -220,56 +232,11 @@ const downloadPhoto = async (
 	}
 };
 
-const sendShadowTelegram = async (
-	env: Env,
-	conversationId: string,
-	orders: Array<ExtractedOrder>,
-): Promise<void> => {
-	if (env.BRIDGE_SHADOW_TELEGRAM !== "true") {
-		return;
-	}
-	const token = env.TELEGRAM_ADMIN_BOT_TOKEN;
-	const chatIds = (env.TELEGRAM_ADMIN_CHAT_ID ?? "")
-		.split(",")
-		.map((id) => id.trim())
-		.filter((id) => id.length > 0);
-	if (!token || chatIds.length === 0) {
-		return;
-	}
-	const base = (env.TELEGRAM_API_BASE ?? "https://api.telegram.org").replace(/\/+$/, "");
-	const lines = [
-		`[bridge shadow] ${conversationId} · ${orders.length} order(s)`,
-		...orders.map((o, idx) => {
-			const items = o.items.map((i) => `${i.productId ?? "?"}×${i.qty} ${i.label}`).join(", ");
-			const paymentFlag = o.paymentSent
-				? "paid"
-				: o.paidAmount !== null
-					? `partial ${o.paidAmount.toLocaleString()}₮`
-					: "unpaid";
-			const flags = [
-				o.quotedTotal !== null ? `${o.quotedTotal.toLocaleString()}₮` : "no quote",
-				paymentFlag,
-				...(o.pickup ? ["pickup"] : []),
-				...(o.cancelled ? ["cancelled"] : []),
-			].join(" · ");
-			return `#${idx + 1} (${flags}) — ${items}`;
-		}),
-	];
-	await Promise.allSettled(
-		chatIds.map((chatId) =>
-			fetch(`${base}/bot${encodeURIComponent(token)}/sendMessage`, {
-				body: JSON.stringify({ chat_id: chatId, text: lines.join("\n") }),
-				headers: { "content-type": "application/json" },
-				method: "POST",
-				signal: AbortSignal.timeout(10_000),
-			}),
-		),
-	);
-};
-
-// Polls the human-answered Facebook page on a 5-minute cron, runs extractOrders
-// over changed chats, and logs shadow decisions to Axiom with zero DB writes or
-// customer messages. Automatically stops if the page joins ZERNIO_ACCOUNT_IDS.
+// Polls Mom's Facebook page on a 5-minute cron and runs extractOrders over chats
+// she answered by hand. Each fresh order becomes a draft. Drafts whose catalog
+// total matches Mom's quote go straight into the DB, recorded as already sent to
+// Tsogzolmaa because Mom forwards those herself. The rest wait in /courier. No
+// customer is ever messaged from here.
 export class OrderBridge extends Agent<Env> {
 	private catalogCache?: { at: number; products: Array<CatalogProduct> };
 
@@ -300,12 +267,26 @@ export class OrderBridge extends Agent<Env> {
 				status TEXT NOT NULL DEFAULT 'pending',
 				order_number TEXT,
 				created_at INTEGER NOT NULL,
-				delivery_fee INTEGER
+				delivery_fee INTEGER,
+				decided_at INTEGER,
+				claimed_at INTEGER,
+				payment_sent INTEGER NOT NULL DEFAULT 0
 			)`;
-		// The first captured_drafts shipped without delivery_fee.
-		const columns = this.sql<{ name: string }>`PRAGMA table_info(captured_drafts)`;
-		if (!columns.some((c) => c.name === "delivery_fee")) {
+		// Columns added after captured_drafts first shipped.
+		const columns = new Set(
+			this.sql<{ name: string }>`PRAGMA table_info(captured_drafts)`.map((c) => c.name),
+		);
+		if (!columns.has("delivery_fee")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN delivery_fee INTEGER`;
+		}
+		if (!columns.has("decided_at")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN decided_at INTEGER`;
+		}
+		if (!columns.has("claimed_at")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN claimed_at INTEGER`;
+		}
+		if (!columns.has("payment_sent")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN payment_sent INTEGER NOT NULL DEFAULT 0`;
 		}
 	}
 
@@ -320,7 +301,7 @@ export class OrderBridge extends Agent<Env> {
 		const startedAt = Date.now();
 		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
 		const accountId = this.env.BRIDGE_ACCOUNT_ID?.trim() ?? "";
-		if (mode !== "shadow" || !accountId) {
+		if (mode !== "drafts" || !accountId) {
 			return { changed: 0, checked: 0, errors: 0, extracted: 0, skipped: "disabled" };
 		}
 		const managedByBot = accountIds(this.env).includes(accountId);
@@ -391,7 +372,9 @@ export class OrderBridge extends Agent<Env> {
 	}
 
 	listCapturedDrafts(): Array<CapturedDraft> {
-		const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS;
+		const now = Date.now();
+		this.releaseStaleClaims(now);
+		const cutoff = now - FORTY_EIGHT_HOURS_MS;
 		return this.sql<CapturedDraftRow>`
 			SELECT * FROM captured_drafts
 			WHERE status = 'pending' AND created_at >= ${cutoff}
@@ -404,15 +387,43 @@ export class OrderBridge extends Agent<Env> {
 		return row === undefined ? undefined : toCapturedDraft(row);
 	}
 
-	markCapturedDraft(
-		draftKey: string,
-		status: "dismissed" | "imported",
-		orderNumber?: string,
-	): void {
+	// Takes a pending draft for import. The DO runs this without awaiting, so two
+	// taps can't both get it. Stale claims from a crashed worker expire after CLAIM_STALE_MS.
+	claimCapturedDraft(draftKey: string): CapturedDraft | undefined {
+		const now = Date.now();
+		this.releaseStaleClaims(now);
+		const draft = this.getCapturedDraft(draftKey);
+		if (draft?.status !== "pending") {
+			return undefined;
+		}
 		void this.sql`
 			UPDATE captured_drafts
-			SET status = ${status}, order_number = COALESCE(${orderNumber ?? null}, order_number)
+			SET status = 'importing', claimed_at = ${now}
 			WHERE draft_key = ${draftKey}`;
+		return draft;
+	}
+
+	markCapturedDraft(
+		draftKey: string,
+		status: "dismissed" | "imported" | "pending",
+		orderNumber?: string,
+	): void {
+		const decidedAt = status === "pending" ? null : Date.now();
+		void this.sql`
+			UPDATE captured_drafts
+			SET status = ${status},
+				order_number = COALESCE(${orderNumber ?? null}, order_number),
+				decided_at = ${decidedAt},
+				claimed_at = NULL
+			WHERE draft_key = ${draftKey}`;
+	}
+
+	private releaseStaleClaims(now: number): void {
+		const staleBefore = now - CLAIM_STALE_MS;
+		void this.sql`
+			UPDATE captured_drafts
+			SET status = 'pending', claimed_at = NULL
+			WHERE status = 'importing' AND (claimed_at IS NULL OR claimed_at < ${staleBefore})`;
 	}
 
 	adminStatus() {
@@ -494,6 +505,7 @@ export class OrderBridge extends Agent<Env> {
 		accountId: string,
 		conversationId: string,
 		requireRecentHuman: boolean,
+		since: number,
 	): Promise<{ latestMsgId: string | null; messages: Array<ChatMessage>; skippedHuman?: boolean }> {
 		const url =
 			`${zernioBaseUrl(this.env)}/v1/inbox/conversations/${encodeURIComponent(conversationId)}/messages` +
@@ -506,10 +518,11 @@ export class OrderBridge extends Agent<Env> {
 			throw new Error(`Zernio list messages failed: ${res.status}`);
 		}
 		const parsed = v.parse(messageListSchema, await res.json());
-		const sorted = parsed.messages.toSorted(
+		const all = parsed.messages.toSorted(
 			(a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
 		);
-		const latestMsgId = sorted.at(-1)?.id ?? null;
+		const latestMsgId = all.at(-1)?.id ?? null;
+		const sorted = all.filter((m) => Date.parse(m.createdAt) > since);
 		if (requireRecentHuman) {
 			const cutoff = Date.now() - TWELVE_HOURS_MS;
 			const hasHuman = sorted.some((m) => {
@@ -569,6 +582,7 @@ export class OrderBridge extends Agent<Env> {
 	): Promise<void> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
+		this.releaseStaleClaims(now);
 		const keep = new Set<string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now);
@@ -577,22 +591,25 @@ export class OrderBridge extends Agent<Env> {
 			}
 			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal}`;
 			const itemsJson = JSON.stringify(draft.items);
+			const paymentSentInt = draft.paymentSent ? 1 : 0;
 			keep.add(draftKey);
 			void this.sql`
 				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, delivery_fee, status, created_at
+					quoted_total, delivery_fee, payment_sent, status, created_at
 				) VALUES (
 					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
-					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, 'pending', ${now}
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, 'pending', ${now}
 				)
 				ON CONFLICT (draft_key) DO UPDATE SET
 					customer_name = ${customerName},
 					address = ${draft.address},
 					items_json = ${itemsJson},
 					delivery_fee = ${draft.deliveryFee},
+					payment_sent = ${paymentSentInt},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
+			await this.autoImport(draftKey);
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -602,6 +619,43 @@ export class OrderBridge extends Agent<Env> {
 				void this
 					.sql`UPDATE captured_drafts SET status = 'superseded' WHERE draft_key = ${draft_key}`;
 			}
+		}
+	}
+
+	// Puts the draft in the DB with nobody tapping anything, when the catalog
+	// subtotal plus an accepted delivery fee (5k or 7k) equals Mom's exact quote
+	// and the order hasn't already been paid in chat. Already-paid chats stay in
+	// /courier so we never create a fake unpaid order on /courier?tab=payments.
+	private async autoImport(draftKey: string): Promise<void> {
+		const draft = this.getCapturedDraft(draftKey);
+		if (draft?.status !== "pending") {
+			return;
+		}
+		const catalogTotal = draftCatalogTotal(draft);
+		const fields = {
+			catalog_total: catalogTotal,
+			conversation: draft.conversationId,
+			event: "bridge_draft" as const,
+			quoted_total: draft.quotedTotal,
+		};
+		if (draft.paymentSent) {
+			log({ ...fields, outcome: "already_paid" });
+			return;
+		}
+		if (!draftMatchesQuote(draft)) {
+			log({ ...fields, outcome: "total_mismatch" });
+			return;
+		}
+		if (this.claimCapturedDraft(draftKey) === undefined) {
+			return;
+		}
+		try {
+			const orderNumber = await createDraftOrder(this.env, draft, "auto");
+			this.markCapturedDraft(draftKey, "imported", orderNumber);
+			log({ ...fields, order_number: orderNumber, outcome: "auto_imported" });
+		} catch (error) {
+			this.markCapturedDraft(draftKey, "pending");
+			logError({ ...fields, error: errorFields(error), outcome: "error" });
 		}
 	}
 
@@ -630,6 +684,16 @@ export class OrderBridge extends Agent<Env> {
 		);
 	}
 
+	// The model reads only the last 3 days, and nothing from before the chat's
+	// latest import or dismissal, so items from older orders in long chats don't
+	// get merged into a new draft.
+	private extractSince(conversationId: string): number {
+		const [row] = this.sql<{ at: number | null }>`
+			SELECT MAX(decided_at) AS at FROM captured_drafts
+			WHERE conversation_id = ${conversationId} AND status IN ('imported', 'dismissed')`;
+		return Math.max(Date.now() - SEVENTY_TWO_HOURS_MS, row?.at ?? 0);
+	}
+
 	private async processConversation(input: {
 		accountId: string;
 		catalog: Array<CatalogProduct>;
@@ -651,6 +715,7 @@ export class OrderBridge extends Agent<Env> {
 			input.accountId,
 			input.conversationId,
 			input.managedByBot,
+			this.extractSince(input.conversationId),
 		);
 		if (
 			skippedHuman ||
@@ -707,7 +772,6 @@ export class OrderBridge extends Agent<Env> {
 				tokens_in: usage.inputTokens ?? 0,
 				tokens_out: usage.outputTokens ?? 0,
 			});
-			await sendShadowTelegram(this.env, input.conversationId, orders);
 		}
 		return { changed, extracted: true };
 	}
