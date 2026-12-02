@@ -9,15 +9,15 @@ export const INBOUND_PREFIX = "messenger-inbound/";
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-const EXTENSION_BY_TYPE = {
-	"image/gif": "gif",
-	"image/jpeg": "jpg",
-	"image/png": "png",
-	"image/webp": "webp",
-} as const satisfies Record<string, string>;
+const EXTENSION_BY_TYPE = new Map<string, string>([
+	["image/gif", "gif"],
+	["image/jpeg", "jpg"],
+	["image/png", "png"],
+	["image/webp", "webp"],
+]);
 
 const extensionFor = (contentType: string | undefined): string =>
-	contentType === undefined ? "img" : (EXTENSION_BY_TYPE[contentType] ?? "img");
+	contentType === undefined ? "img" : (EXTENSION_BY_TYPE.get(contentType) ?? "img");
 
 // Stable, collision-free R2 key for one attachment of one message, keyed by
 // session + message id + index so a Telegram retry of the same update

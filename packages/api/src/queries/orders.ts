@@ -408,7 +408,32 @@ export const orderQueries = {
 		},
 
 		async getOrderDetailsByOrderIdTx(tx: TransactionType, orderId: number) {
-			return tx.select().from(OrderDetailsTable).where(eq(OrderDetailsTable.orderId, orderId));
+			return tx
+				.select({
+					deletedAt: OrderDetailsTable.deletedAt,
+					id: OrderDetailsTable.id,
+					orderId: OrderDetailsTable.orderId,
+					price: OrderDetailsTable.price,
+					productId: OrderDetailsTable.productId,
+					productPrice: ProductsTable.price,
+					quantity: OrderDetailsTable.quantity,
+				})
+				.from(OrderDetailsTable)
+				.innerJoin(ProductsTable, eq(OrderDetailsTable.productId, ProductsTable.id))
+				.where(eq(OrderDetailsTable.orderId, orderId));
+		},
+
+		async getOrderForUpdateTx(tx: TransactionType, id: number) {
+			const [order] = await tx
+				.select({
+					deletedAt: OrdersTable.deletedAt,
+					id: OrdersTable.id,
+					status: OrdersTable.status,
+				})
+				.from(OrdersTable)
+				.where(eq(OrdersTable.id, id))
+				.for("update");
+			return order ?? null;
 		},
 
 		async getPaginatedOrders(params: {
@@ -599,13 +624,29 @@ export const orderQueries = {
 				.where(and(eq(OrdersTable.id, id), isNull(OrdersTable.deletedAt)));
 		},
 
+		async patchOrderHeaderTx(
+			tx: TransactionType,
+			id: number,
+			data: {
+				address?: string;
+				addressZoneId?: number | null;
+				customerPhone?: number;
+				deliveryProvider?: DeliveryProvider;
+				notes?: string | null;
+				status?: OrderStatusType;
+			},
+		) {
+			await tx
+				.update(OrdersTable)
+				.set(data)
+				.where(and(eq(OrdersTable.id, id), isNull(OrdersTable.deletedAt)));
+		},
+
 		async restoreOrderTx(tx: TransactionType, id: number) {
 			await tx
 				.update(OrderDetailsTable)
 				.set({ deletedAt: null })
 				.where(eq(OrderDetailsTable.orderId, id));
-
-			await tx.update(SalesTable).set({ deletedAt: null }).where(eq(SalesTable.orderId, id));
 
 			await tx.update(PaymentsTable).set({ deletedAt: null }).where(eq(PaymentsTable.orderId, id));
 
@@ -690,6 +731,13 @@ export const orderQueries = {
 			});
 		},
 
+		async softDeleteOrderSalesTx(tx: TransactionType, orderId: number) {
+			await tx
+				.update(SalesTable)
+				.set({ deletedAt: new Date() })
+				.where(and(eq(SalesTable.orderId, orderId), isNull(SalesTable.deletedAt)));
+		},
+
 		async softDeleteOrderTx(tx: TransactionType, id: number) {
 			const now = new Date();
 			await tx
@@ -720,6 +768,32 @@ export const orderQueries = {
 			const updated = await db()
 				.update(OrdersTable)
 				// drizzle skips undefined fields; null addressZoneId still clears it
+				.set({
+					addressZoneId: options?.addressZoneId,
+					deliveryProvider: options?.deliveryProvider,
+					status,
+				})
+				.where(and(...conditions))
+				.returning({ id: OrdersTable.id });
+			return updated.length > 0;
+		},
+
+		async updateOrderStatusTx(
+			tx: TransactionType,
+			id: number,
+			status: OrderStatus,
+			options?: {
+				addressZoneId?: number | null;
+				deliveryProvider?: DeliveryProvider;
+				fromStatus?: OrderStatus;
+			},
+		) {
+			const conditions = [eq(OrdersTable.id, id), isNull(OrdersTable.deletedAt)];
+			if (options?.fromStatus !== undefined) {
+				conditions.push(eq(OrdersTable.status, options.fromStatus));
+			}
+			const updated = await tx
+				.update(OrdersTable)
 				.set({
 					addressZoneId: options?.addressZoneId,
 					deliveryProvider: options?.deliveryProvider,

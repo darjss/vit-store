@@ -48,7 +48,3 @@ export const rateLimit = ({ getRateLimitKey, rateLimiter }: RateLimitMiddlewareO
 		await next();
 	});
 };
-
-const isRateLimitOk = (c: Context): boolean => {
-	return c.get(RATE_LIMIT_CONTEXT_KEY) ?? false;
-};
