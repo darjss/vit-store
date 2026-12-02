@@ -18,4 +18,5 @@ export const requireAdminSession: MiddlewareHandler<ServerHonoEnv> = async (c, n
 		user_type: "admin",
 	});
 	await next();
+	return undefined;
 };

@@ -1,4 +1,8 @@
-import { PRODUCT_REVIEW_CUTOFF_DATE, type status } from "@vit/shared/constants";
+import {
+	type editableProductFields,
+	PRODUCT_REVIEW_CUTOFF_DATE,
+	type status,
+} from "@vit/shared/constants";
 import type { SQL } from "drizzle-orm";
 import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { db } from "~/db/client";
@@ -10,6 +14,7 @@ import type { TransactionType } from "~/lib/types";
 type DbOrTx = ReturnType<typeof db> | TransactionType;
 
 type ProductStatus = (typeof status)[number];
+type EditableProductField = (typeof editableProductFields)[number];
 
 import { hydrateProductsBySearchIds, searchProductIds } from "~/queries/products/shared";
 
@@ -299,15 +304,14 @@ export const adminQueries = {
 		return db().transaction((tx) => applyStockTransition(tx, { productId: id, setTo: newStock }));
 	},
 
-	async softDeleteProductImages(productId: number) {
-		const images = await this.getProductImages(productId);
-		const deletePromises = images.map((image) =>
-			db()
-				.update(ProductImagesTable)
-				.set({ deletedAt: new Date() })
-				.where(and(eq(ProductImagesTable.id, image.id), isNull(ProductImagesTable.deletedAt))),
-		);
-		await Promise.allSettled(deletePromises);
+	async softDeleteProductImages(productId: number, tx?: DbOrTx) {
+		const conn = tx ?? db();
+		await conn
+			.update(ProductImagesTable)
+			.set({ deletedAt: new Date() })
+			.where(
+				and(eq(ProductImagesTable.productId, productId), isNull(ProductImagesTable.deletedAt)),
+			);
 	},
 
 	async updateProduct(
@@ -319,13 +323,20 @@ export const adminQueries = {
 			dailyIntake?: number;
 			description?: string;
 			expirationDate?: string | null;
+			ingredients?: Array<string>;
 			name: string;
+			name_mn?: string | null;
 			potency?: string;
 			price?: number;
+			seoDescription?: string | null;
+			seoTitle?: string | null;
 			slug: string;
 			status?: ProductStatus;
 			stock?: number;
+			tags?: Array<string>;
+			weightGrams?: number;
 		},
+		images?: Array<{ isPrimary: boolean; url: string }>,
 	) {
 		return db().transaction(async (tx) => {
 			const [currentProduct] = await tx
@@ -334,7 +345,7 @@ export const adminQueries = {
 				.where(and(eq(ProductsTable.id, id), isNull(ProductsTable.deletedAt)))
 				.for("update");
 			if (!currentProduct) {
-				return null;
+				return { found: false as const, stockChange: null };
 			}
 
 			const { stock, ...productData } = data;
@@ -346,11 +357,24 @@ export const adminQueries = {
 				.update(ProductsTable)
 				.set({ ...productData, oldSlugs })
 				.where(and(eq(ProductsTable.id, id), isNull(ProductsTable.deletedAt)));
-			return stock === undefined ? null : applyStockTransition(tx, { productId: id, setTo: stock });
+			if (images !== undefined) {
+				// Always soft-delete + reinsert images inside the same transaction so
+				// primary-image reorder (same URLs, different order) is honored and a
+				// mid-save failure rolls back instead of leaving zero images.
+				await this.softDeleteProductImages(id, tx);
+				if (images.length > 0) {
+					await this.createProductImages(id, images, tx);
+				}
+			}
+			const stockChange =
+				stock === undefined
+					? null
+					: await applyStockTransition(tx, { productId: id, setTo: stock });
+			return { found: true as const, stockChange };
 		});
 	},
 
-	async updateProductField(id: number, field: string, value: string | number | null) {
+	async updateProductField(id: number, field: EditableProductField, value: string | number | null) {
 		await db()
 			.update(ProductsTable)
 			.set({ [field]: value })

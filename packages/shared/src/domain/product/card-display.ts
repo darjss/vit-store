@@ -89,6 +89,7 @@ const removePrefix = (name: string, prefix: string) => {
 			return name.slice(index + 1).trim();
 		}
 	}
+	return undefined;
 };
 
 const removeBrandPrefix = (name: string, brand?: string | null) => {
@@ -127,6 +128,7 @@ const findStandaloneForm = (value: string) => {
 	if (/liquids?|oils?|solutions?|шингэн/iu.test(value)) {
 		return "Шингэн";
 	}
+	return undefined;
 };
 
 const inferPackageForm = (amount?: string | null) =>

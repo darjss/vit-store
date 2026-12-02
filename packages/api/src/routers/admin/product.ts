@@ -9,6 +9,37 @@ import { PRODUCT_PER_PAGE, editableProductFields } from "~/lib/constants";
 import { scheduleProductSearchRebuild, searchProducts } from "~/lib/product-search/client";
 import { getRestockWaitCount, listRestockWaitlist, scheduleRestockDispatch } from "~/lib/restock";
 import { adminProcedure, type baseProcedure, botProcedure, router } from "~/lib/trpc";
+const slugifyProductName = (name: string) =>
+	name
+		.toLowerCase()
+		.replaceAll(/[^a-z0-9]+/g, "-")
+		.replaceAll(/^-+|-+$/g, "");
+
+const composeCreateProductName = (
+	brandName: string,
+	rawName: string,
+	potency: string,
+	amount: string,
+) => {
+	const name = rawName.trim();
+	const brand = brandName.trim();
+	const trimmedPotency = potency.trim();
+	const trimmedAmount = amount.trim();
+	const lowerName = name.toLowerCase();
+	const parts: Array<string> = [];
+	if (brand && !lowerName.startsWith(brand.toLowerCase())) {
+		parts.push(brand);
+	}
+	parts.push(name);
+	if (trimmedPotency && !lowerName.includes(trimmedPotency.toLowerCase())) {
+		parts.push(trimmedPotency);
+	}
+	if (trimmedAmount && !lowerName.includes(trimmedAmount.toLowerCase())) {
+		parts.push(trimmedAmount);
+	}
+	return parts.join(" ");
+};
+
 const normalizeExpirationDate = (value?: string | null) => {
 	if (!value) {
 		return null;
@@ -124,11 +155,13 @@ export function buildProductRouter<P extends typeof baseProcedure>(proc: P) {
 						message: "Brand not found",
 					});
 				}
-				const productName = `${brand.name} ${input.name} ${input.potency} ${input.amount}`;
-				const slug = productName
-					.toLowerCase()
-					.replaceAll(/[^a-z0-9]+/g, "-")
-					.replaceAll(/^-+|-+$/g, "");
+				const productName = composeCreateProductName(
+					brand.name,
+					input.name,
+					input.potency,
+					input.amount,
+				);
+				const slug = slugifyProductName(productName);
 				const productResult = await db().transaction(async (tx) => {
 					const created = await productQueries.admin.createProduct(
 						{
@@ -493,35 +526,34 @@ export function buildProductRouter<P extends typeof baseProcedure>(proc: P) {
 						message: "Brand not found",
 					});
 				}
-				const productName = `${brand.name} ${input.name} ${input.potency} ${input.amount}`;
-				const slug = productName
-					.toLowerCase()
-					.replaceAll(/[^a-z0-9]+/g, "-")
-					.replaceAll(/^-+|-+$/g, "");
-				const stockChange = await productQueries.admin.updateProduct(input.id, {
-					...productData,
-					expirationDate: normalizedExpirationDate,
-					name: productName,
-					slug,
-				});
-				// Always soft-delete + reinsert images on every updateProduct so
-				// primary-image reorder (same URLs, different order) is honored.
-				// The previous URL-only sorted diff missed isPrimary changes, so
-				// reordering images to promote a different one to primary never
-				// persisted. Images are cheap; reinserting avoids that bug.
-				await productQueries.admin.softDeleteProductImages(input.id);
-				if (filteredImages.length > 0) {
-					const imagesToInsert = filteredImages.map((image, index) => ({
-						isPrimary: index === 0,
-						productId: input.id,
-						url: image.url,
-					}));
-					await productQueries.admin.createProductImages(input.id, imagesToInsert);
+				// The edit form seeds `input.name` from the stored full product name,
+				// so keep it as-is instead of re-stacking brand/potency/amount on every save.
+				const productName = input.name.trim();
+				const slug = slugifyProductName(productName);
+				const imagesToInsert = filteredImages.map((image, index) => ({
+					isPrimary: index === 0,
+					url: image.url,
+				}));
+				const updated = await productQueries.admin.updateProduct(
+					input.id,
+					{
+						...productData,
+						expirationDate: normalizedExpirationDate,
+						name: productName,
+						slug,
+					},
+					imagesToInsert,
+				);
+				if (!updated.found) {
+					throw new TRPCError({
+						code: "NOT_FOUND",
+						message: "Product not found",
+					});
 				}
 				await purgeCatalogCache(ctx, [input.id]);
 				scheduleProductSearchRebuild(ctx, "product_updated");
-				if (stockChange) {
-					scheduleRestockDispatch(ctx, stockChange);
+				if (updated.stockChange) {
+					scheduleRestockDispatch(ctx, updated.stockChange);
 				}
 				return { message: "Product updated successfully" };
 			} catch (error) {
