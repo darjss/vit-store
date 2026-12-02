@@ -240,8 +240,14 @@ export class Ingress extends Agent<Env> {
 		void this.sql`DELETE FROM active_handoffs WHERE thread_id = ${threadId}`;
 	}
 
-	resolveThread(conversationId: string): ResolvedThread {
-		const suffix = `:${conversationId}`;
+	resolveThread(key: string): ResolvedThread {
+		const exact = this.sql<{ customer_name: string | null; thread_id: string }>`
+			SELECT thread_id, customer_name FROM threads
+			WHERE thread_id = ${key} LIMIT 1`[0];
+		if (exact !== undefined) {
+			return { customerName: exact.customer_name ?? undefined, threadId: exact.thread_id };
+		}
+		const suffix = `:${key}`;
 		const handoff = this.sql<{ customer_name: string; thread_id: string }>`
 			SELECT thread_id, customer_name FROM active_handoffs
 			WHERE thread_id LIKE ${`%${suffix}`} LIMIT 1`[0];

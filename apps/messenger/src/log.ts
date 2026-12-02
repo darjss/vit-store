@@ -60,6 +60,13 @@ export type LogEvent =
 			reason: string;
 			thread: string;
 	  }
+	| {
+			event: "control_transition";
+			from: string;
+			reason?: string;
+			thread: string;
+			to: string;
+	  }
 	| { event: "history_prefill"; outcome: string; thread: string }
 	| { event: "human_pause"; human_at: string; light?: boolean; thread: string }
 	| {

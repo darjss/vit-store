@@ -127,6 +127,53 @@ const handleConfirmCallback = async (
 	await deps.enqueueTurn(buildConfirmText(boundMessageId), updateId, chatId);
 };
 
+const RESUME_CONFIRM_LINE = "✅ Bot руу буцаалаа";
+
+const handleResumeCallback = async (
+	env: Env,
+	api: Api,
+	query: TelegramCallbackQuery,
+	threadKey: string,
+): Promise<void> => {
+	const message = query.message;
+	if (message === undefined) {
+		return;
+	}
+	const chatId = message.chat.id;
+	const messageId = message.message_id;
+	const ingress = await getAgentByName(env.Ingress, "default");
+	const resolved = await ingress.resolveThread(threadKey);
+	if (resolved.threadId === undefined) {
+		await api.answerCallbackQuery(query.id, { text: "Энэ чат олдсонгүй." });
+		await api.sendMessage(chatId, "Энэ чат олдсонгүй.");
+		return;
+	}
+	const conversation = await getAgentByName(env.Conversation, resolved.threadId);
+	await conversation.adminResume();
+	await ingress.clearHandoff(resolved.threadId);
+	await api.answerCallbackQuery(query.id, { text: RESUME_CONFIRM_LINE });
+
+	const originalText = message.text?.trim();
+	const who = resolved.customerName ? ` — ${resolved.customerName}` : "";
+	if (originalText && originalText.length > 0) {
+		const updatedText = originalText.includes(RESUME_CONFIRM_LINE)
+			? originalText
+			: `${originalText}\n\n${RESUME_CONFIRM_LINE}`;
+		await api
+			.editMessageText(chatId, messageId, updatedText, {
+				link_preview_options: { is_disabled: true },
+				reply_markup: { inline_keyboard: [] },
+			})
+			.catch(async () => {
+				await clearInlineButtons(api, chatId, messageId).catch(() => {});
+				await api.sendMessage(chatId, `${RESUME_CONFIRM_LINE}${who}`);
+			});
+		return;
+	}
+	await clearInlineButtons(api, chatId, messageId).catch(() => {});
+	await api.sendMessage(chatId, `${RESUME_CONFIRM_LINE}${who}`);
+};
+
 const handleOpsCallback = async (
 	env: Env,
 	api: Api,
@@ -161,21 +208,6 @@ const handleOpsCallback = async (
 		await api.sendMessage(chatId, msg, { link_preview_options: { is_disabled: true } });
 		return true;
 	}
-	if (data.startsWith("resume:")) {
-		const convId = data.slice("resume:".length).trim();
-		const resolved = await ingress.resolveThread(convId);
-		if (resolved.threadId === undefined) {
-			await api.sendMessage(chatId, "Энэ чат олдсонгүй.");
-			return true;
-		}
-		const conversation = await getAgentByName(env.Conversation, resolved.threadId);
-		await conversation.adminResume();
-		await ingress.clearHandoff(resolved.threadId);
-		await clearInlineButtons(api, chatId, messageId).catch(() => {});
-		const who = resolved.customerName ? ` — ${resolved.customerName}` : "";
-		await api.sendMessage(chatId, `✅ Бот дахин аслаа${who}`);
-		return true;
-	}
 	return false;
 };
 
@@ -197,6 +229,10 @@ export const handleTelegramCallback = async (
 	}
 
 	const data = query.data?.trim() ?? "";
+	if (data.startsWith("resume:")) {
+		await handleResumeCallback(env, api, query, data.slice("resume:".length).trim());
+		return;
+	}
 	const previewAction = parseTelegramCallbackData(data).action;
 	if (previewAction === TELEGRAM_CALLBACK.SHIP_ALL || data === "ops_dispatch") {
 		await api.answerCallbackQuery(query.id, { text: "Илгээж байна…" });
