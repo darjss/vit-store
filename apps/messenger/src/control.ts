@@ -45,7 +45,7 @@ export type HumanActiveControl = v.InferOutput<typeof humanActiveControlSchema>;
 export type ControlEvent =
 	| { kind: "admin_return_to_bot" }
 	| { kind: "bot_escalated"; reason: string; summary: string }
-	| { hasPhoto: boolean; kind: "customer_message"; text: string }
+	| { allowIdleReset?: boolean; hasPhoto: boolean; kind: "customer_message"; text: string }
 	| { at: number; kind: "human_replied" };
 
 export type ControlEffect =
@@ -199,9 +199,10 @@ const transitionHumanActiveMessage = (
 	hasPhoto: boolean,
 	text: string,
 	now: number,
+	allowIdleReset = true,
 ): ControlTransition => {
 	const lastActivity = Math.max(current.lastHumanAt, current.lastCustomerAt);
-	if (now - lastActivity >= HUMAN_IDLE_RESET_MS) {
+	if (allowIdleReset && now - lastActivity >= HUMAN_IDLE_RESET_MS) {
 		return {
 			effects: [
 				{ kind: "sync_human_messages" },
@@ -258,7 +259,13 @@ const transitionHumanActive = (
 		case "bot_escalated":
 			return escalateTransition(event.reason, event.summary, now);
 		case "customer_message":
-			return transitionHumanActiveMessage(current, event.hasPhoto, event.text, now);
+			return transitionHumanActiveMessage(
+				current,
+				event.hasPhoto,
+				event.text,
+				now,
+				event.allowIdleReset ?? true,
+			);
 		case "human_replied":
 			return {
 				effects: [{ kind: "sync_human_messages" }],
@@ -361,7 +368,12 @@ export const readControlState = (store: ControlMetaStore, now = Date.now()): Thr
 			// Fall back to legacy migration if control_json is malformed.
 		}
 	}
-	return migrateLegacyControl(store, now);
+	const migrated = migrateLegacyControl(store, now);
+	const hasLegacyKeys = LEGACY_PAUSE_KEYS.some((key) => store.getMeta(key) !== undefined);
+	if (hasLegacyKeys || raw !== undefined) {
+		writeControlState(store, migrated);
+	}
+	return migrated;
 };
 
 export const writeControlState = (store: ControlMetaStore, next: ThreadControl): void => {
@@ -369,4 +381,27 @@ export const writeControlState = (store: ControlMetaStore, next: ThreadControl):
 	for (const key of LEGACY_PAUSE_KEYS) {
 		store.deleteMeta(key);
 	}
+};
+
+export const withoutFollowupThrottleUpdate = (
+	current: ThreadControl,
+	next: ThreadControl,
+): ThreadControl => {
+	if (current.state === "human_required" && next.state === "human_required") {
+		return current;
+	}
+	if (current.state === "human_active" && next.state === "human_active") {
+		const reverted: HumanActiveControl = {
+			lastCustomerAt: next.lastCustomerAt,
+			lastHumanAt: next.lastHumanAt,
+			origin: next.origin,
+			startedAt: next.startedAt,
+			state: "human_active",
+		};
+		if (current.lastAlertAt !== undefined) {
+			reverted.lastAlertAt = current.lastAlertAt;
+		}
+		return reverted;
+	}
+	return next;
 };
