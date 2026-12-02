@@ -25,7 +25,10 @@
 	"type": "module",
 	"scripts": {
 		"prepare": "vp config --no-hooks",
-		"check": "vp check",
+		"check": "vp check && bun run check:escapes && bun run check:docs",
+		"check:escapes": "bun tools/check-escapes.ts",
+		"check:docs": "bun tools/check-docs.ts",
+		"doctor": "bun tools/doctor.ts",
 		"fmt": "vp fmt",
 		"fmt:fix": "vp fmt --write",
 		"lint": "vp lint",

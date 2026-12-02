@@ -53,12 +53,14 @@ All lint and typecheck work follows one bar.
 **Verify before PASS**
 
 ```bash
-bunx vp lint <path>
-bunx vp fmt --check
+bun run check       # oxfmt + oxlint + tools/check-escapes.ts + tools/check-docs.ts
+bun run check-types
+bun run doctor      # local Bun, Docker, disk, env/cf, and dev-port check
 ```
 
 ## Working norms
 
+- Merging to `main` triggers `.github/workflows/deploy.yml`, which deploys changed apps (`server`, `admin`, `storev2` via Alchemy `CloudflareStateStore`, `messenger` via Wrangler) and runs `/health-check` / `/health` smoke checks.
 - Use the `btca-local` skill when work depends on third-party library internals; cite local paths in summaries.
 - After an issue branch is approved/fixed, push it, open a PR, watch Macroscope (unless told otherwise), merge when safe, and clean up worktrees.
 - In isolated worktrees, reference `~/dev/vit-store/.env.prod` via `--env-file` rather than shell-sourcing `.env*`. Never commit secrets or `messenger-chat-history/`.

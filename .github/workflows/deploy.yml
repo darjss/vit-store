@@ -1,0 +1,209 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which app(s) to deploy"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - server
+          - admin
+          - storev2
+          - messenger
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.detect.outputs.server }}
+      admin: ${{ steps.detect.outputs.admin }}
+      storev2: ${{ steps.detect.outputs.storev2 }}
+      messenger: ${{ steps.detect.outputs.messenger }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            target="${{ inputs.target }}"
+            echo "server=$([ "$target" = "all" ] || [ "$target" = "server" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "admin=$([ "$target" = "all" ] || [ "$target" = "admin" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "storev2=$([ "$target" = "all" ] || [ "$target" = "storev2" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            echo "messenger=$([ "$target" = "all" ] || [ "$target" = "messenger" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          before="${{ github.event.before }}"
+          after="${{ github.sha }}"
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "server=true" >> "$GITHUB_OUTPUT"
+            echo "admin=true" >> "$GITHUB_OUTPUT"
+            echo "storev2=true" >> "$GITHUB_OUTPUT"
+            echo "messenger=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed=$(git diff --name-only "$before" "$after")
+          has() { echo "$changed" | grep -qE "$1"; }
+
+          server=false
+          admin=false
+          storev2=false
+          messenger=false
+          shared='^(package\.json|bun\.lock|tsconfig\.base\.json|tsconfig\.json|patches/)'
+
+          if has '^(apps/server/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
+            server=true
+          fi
+          if has '^(apps/admin/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
+            admin=true
+          fi
+          if has '^(apps/storev2/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
+            storev2=true
+          fi
+          if has '^(apps/messenger/|packages/shared/)' || has "$shared"; then
+            messenger=true
+          fi
+
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          echo "admin=$admin" >> "$GITHUB_OUTPUT"
+          echo "storev2=$storev2" >> "$GITHUB_OUTPUT"
+          echo "messenger=$messenger" >> "$GITHUB_OUTPUT"
+
+  deploy-server:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "1"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      ALCHEMY_STATE_TOKEN: ${{ secrets.ALCHEMY_STATE_TOKEN }}
+      ALCHEMY_PASSWORD: ${{ secrets.ALCHEMY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Write .env.prod
+        env:
+          ENV_PROD: ${{ secrets.ENV_PROD }}
+        run: printf '%s' "$ENV_PROD" > .env.prod
+      - run: bun install --frozen-lockfile
+      - name: Deploy server
+        working-directory: apps/server
+        run: bun run deploy
+      - name: Health check server
+        run: curl -fsS --retry 10 --retry-all-errors --retry-delay 6 https://api.amerikvitamin.mn/health-check | jq -e '.status == "good"'
+
+  deploy-admin:
+    needs: [changes, deploy-server]
+    if: always() && needs.changes.outputs.admin == 'true' && (needs.deploy-server.result == 'success' || needs.deploy-server.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "1"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      ALCHEMY_STATE_TOKEN: ${{ secrets.ALCHEMY_STATE_TOKEN }}
+      ALCHEMY_PASSWORD: ${{ secrets.ALCHEMY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Write .env.prod
+        env:
+          ENV_PROD: ${{ secrets.ENV_PROD }}
+        run: printf '%s' "$ENV_PROD" > .env.prod
+      - run: bun install --frozen-lockfile
+      - name: Deploy admin
+        working-directory: apps/admin
+        run: bun run deploy
+      - name: Health check admin
+        run: curl -fsSI --retry 10 --retry-all-errors --retry-delay 6 https://admin.amerikvitamin.mn >/dev/null
+
+  deploy-storev2:
+    needs: [changes, deploy-server]
+    if: always() && needs.changes.outputs.storev2 == 'true' && (needs.deploy-server.result == 'success' || needs.deploy-server.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: "1"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      ALCHEMY_STATE_TOKEN: ${{ secrets.ALCHEMY_STATE_TOKEN }}
+      ALCHEMY_PASSWORD: ${{ secrets.ALCHEMY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Write .env.prod
+        env:
+          ENV_PROD: ${{ secrets.ENV_PROD }}
+        run: printf '%s' "$ENV_PROD" > .env.prod
+      - run: bun install --frozen-lockfile
+      - name: Deploy storev2
+        working-directory: apps/storev2
+        run: bun run deploy
+      - name: Health check storefront
+        run: curl -fsSI --retry 10 --retry-all-errors --retry-delay 6 https://amerikvitamin.mn >/dev/null
+
+  deploy-messenger:
+    needs: changes
+    if: needs.changes.outputs.messenger == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - run: bun install --frozen-lockfile
+      - name: Deploy vit-store-messenger
+        working-directory: apps/messenger
+        run: bunx wrangler deploy
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      - name: Health check messenger
+        run: curl -fsS --retry 10 --retry-all-errors --retry-delay 6 https://messenger.amerikvitamin.mn/health | jq -e '.ok == true'
