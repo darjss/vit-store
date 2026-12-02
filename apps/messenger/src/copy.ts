@@ -26,6 +26,7 @@ export const ASK_PRODUCT = "Ямар витамин сонирхож байна 
 export const DELIVERY_INFO = `УБ хүргэлт ${Math.round(deliveryFee).toLocaleString("en-US")}₮, өнөөдөр эсвэл маргааш 12-с хойш хүргэнэ (бараагаа аваад шилжүүлнэ). Орон нутаг руу төлбөр орсны дараа унаанд тавина.`;
 
 export const CLAIM_ACK = "За шалгаад хэлье";
+export const RECEIPT_ACK = "Баярлалаа, баримт хүлээж авлаа.";
 export const ALREADY_PAID = "Төлбөр орсон байна";
 export const HANDOFF = "Шалгаад хэлье";
 export const STOREPAY_LINK =
@@ -138,7 +139,12 @@ export const formatOrderCreated = (input: {
 }): string => {
 	const priceText = formatPriceEquation(input.total, input.items);
 	if (!input.countryside) {
-		return `За авлаа. ${formatItemsInline(input.items)}${priceText}, ${DELIVERY_UB.toLowerCase()} (бараагаа аваад шилжүүлнэ). Өөрчлөх бол бичээрэй`;
+		return [
+			`За баярлалаа, захиалга авлаа 😊 ${formatItemsInline(input.items)}${priceText}, ${DELIVERY_UB.toLowerCase()}.`,
+			"Бараагаа хүлээж аваад шилжүүлээрэй:",
+			`Хаан банк ${input.accountNumber} (${input.accountName})`,
+			`Утга: ${input.phone} · шилжүүлээд баримтаа явуулаарай`,
+		].join("\n");
 	}
 	return [
 		`За авлаа. ${formatItemsInline(input.items)}${priceText}, ${DISPATCH_COUNTRYSIDE.toLowerCase()}.`,

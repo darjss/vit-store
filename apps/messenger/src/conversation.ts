@@ -316,8 +316,8 @@ export class Conversation extends Agent<Env> {
 		return runScheduledDeliveryReminder(this.io(), payload.paymentNumber);
 	}
 
-	async notifyOrderPaid(input: { countryside?: boolean; orderNumber: string }) {
-		return confirmOrderPaidInThread(this.io(), input.orderNumber, input.countryside);
+	async notifyOrderPaid(input: { countryside?: boolean; orderNumber: string; silent?: boolean }) {
+		return confirmOrderPaidInThread(this.io(), input.orderNumber, input.countryside, input.silent);
 	}
 
 	adminTranscript() {

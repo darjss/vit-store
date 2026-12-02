@@ -11,10 +11,11 @@ import {
 	formatReminder,
 	MESSENGER_BANK_TRANSFER,
 	mnt,
+	RECEIPT_ACK,
 	TRANSFER_PROMPT,
 } from "./copy";
 import { errorFields, log, logError } from "./log";
-import { storeClient, withTimeout } from "./store";
+import { botClient, storeClient, withTimeout } from "./store";
 import { sendTelegramAlert, sendTelegramOpsNote, sendTelegramOpsNudge } from "./telegram";
 import type { PaymentAction } from "./tools";
 
@@ -419,6 +420,71 @@ export const paymentTick = async (
 	return tickPendingPayment(io, row, live, now);
 };
 
+// Covers Mom's 5k vs 7k delivery fee delta while still rejecting partial deposits.
+export const PAYMENT_AMOUNT_TOLERANCE = 5000;
+
+export const amountMatchesOrder = (
+	observedAmount: number | null | undefined,
+	orderTotal: number,
+): boolean =>
+	observedAmount === null ||
+	observedAmount === undefined ||
+	Math.abs(observedAmount - orderTotal) <= PAYMENT_AMOUNT_TOLERANCE;
+
+const tryConfirmTransferPayment = async (
+	io: ConversationIO,
+	paymentNumber: string,
+): Promise<boolean> => {
+	const client = botClient(io.env);
+	if (client === undefined) {
+		return false;
+	}
+	try {
+		await client.payment.confirmTransferPayment.mutate(
+			{ paymentNumber },
+			{ signal: withTimeout() },
+		);
+		return true;
+	} catch {
+		return false;
+	}
+};
+
+const tryAutoConfirmReceipt = async (
+	io: ConversationIO,
+	input: {
+		paymentNumber?: string;
+		receiptAmount?: number;
+		receiptUrl?: string;
+		total?: number;
+	},
+): Promise<boolean> => {
+	if (
+		input.paymentNumber === undefined ||
+		input.receiptUrl === undefined ||
+		input.total === undefined ||
+		!amountMatchesOrder(input.receiptAmount, input.total)
+	) {
+		return false;
+	}
+	return tryConfirmTransferPayment(io, input.paymentNumber);
+};
+
+const buildClaimAlertLines = (input: {
+	orderNumber?: string;
+	phone?: string;
+	receiptAmount?: number;
+	receiptUrl?: string;
+	total?: number;
+}): Array<string> => [
+	...(input.orderNumber && input.total !== undefined
+		? [`Захиалга: №${input.orderNumber} · ${mnt(input.total)}`]
+		: []),
+	...(input.phone ? [`Утас: ${input.phone}`] : []),
+	...(input.receiptAmount ? [`Баримтын дүн: ${mnt(input.receiptAmount)}`] : []),
+	...(input.receiptUrl ? [`Баримт: ${input.receiptUrl}`] : []),
+];
+
 export const claimTransfer = async (
 	io: ConversationIO,
 	key: string,
@@ -439,37 +505,45 @@ export const claimTransfer = async (
 		io.tapLog("transfer_done", "not_pending", paymentNumber);
 		return false;
 	}
-	const store = storeClient(io.env);
-	const ref = { checkoutToken: row.checkoutToken, paymentNumber };
-	await store.payment.claimTransferPaid.mutate(ref, { signal: withTimeout() }).catch(() => {});
-	io.store.markPaymentClaimed(paymentNumber, receipt);
-	await io.sendPart(`${key}:claim`, { message: CLAIM_ACK });
-	const alertKey = `${key}:claim_alert`;
-	if (!io.store.outboxHas(alertKey)) {
-		const extraLines = [
-			`Захиалга: №${row.orderNumber} · ${mnt(row.total)}`,
-			`Утас: ${row.phone}`,
-			...(receipt?.amount ? [`Баримтын дүн: ${mnt(receipt.amount)}`] : []),
-			...(receipt?.url ? [`Баримт: ${receipt.url}`] : []),
-		];
-		const res = await sendTelegramAlert(io.env, {
-			customerName: io.customerName(),
-			extraLines,
-			reason: "transfer_claim",
-			recentTexts: io.store.recentCustomerTexts(6),
-			tag: "payment",
-			threadId: io.thread,
-		}).catch(() => undefined);
-		if (res?.ok) {
-			io.store.markOutbox(alertKey);
-		}
+	const confirmed = await tryAutoConfirmReceipt(io, {
+		paymentNumber,
+		receiptAmount: receipt?.amount,
+		receiptUrl: receipt?.url,
+		total: row.total,
+	});
+	if (confirmed) {
+		io.store.markPaymentClaimed(paymentNumber, receipt);
+		io.store.markPaymentStatus(paymentNumber, "success");
+		io.store.markOutbox(`pay_${paymentNumber}:paid`);
+		io.triggerOrderDispatch(row.orderNumber);
+		await io.sendPart(`${key}:claim`, { message: RECEIPT_ACK });
+	} else {
+		const store = storeClient(io.env);
+		const ref = { checkoutToken: row.checkoutToken, paymentNumber };
+		await store.payment.claimTransferPaid.mutate(ref, { signal: withTimeout() }).catch(() => {});
+		io.store.markPaymentClaimed(paymentNumber, receipt);
+		await io.sendPart(`${key}:claim`, { message: CLAIM_ACK });
 	}
-	io.tapLog("transfer_done", "claimed", paymentNumber);
+	await sendExternalPaymentAlert(
+		io,
+		`${key}:claim_alert`,
+		confirmed ? "receipt_auto_confirmed" : "transfer_claim",
+		buildClaimAlertLines({
+			orderNumber: row.orderNumber,
+			phone: row.phone,
+			receiptAmount: receipt?.amount,
+			receiptUrl: receipt?.url,
+			total: row.total,
+		}),
+	);
+	const action = confirmed ? "receipt_confirmed" : "claimed";
+	io.tapLog("transfer_done", action, paymentNumber);
 	log({
-		action: "claimed",
+		action,
 		claimed: 1,
 		event: "payment",
 		payment_number: paymentNumber,
+		status: confirmed ? "success" : undefined,
 		thread: io.thread,
 	});
 	return true;
@@ -649,13 +723,14 @@ export const confirmOrderPaidInThread = async (
 	io: ConversationIO,
 	orderNumber: string,
 	countryside = false,
+	silent = false,
 ): Promise<{ sent: boolean }> => {
 	const row = io.store.paymentByOrderNumber(orderNumber);
 	const key = row ? `pay_${row.paymentNumber}:paid` : `order_${orderNumber}:paid`;
 	if (row !== undefined) {
 		io.store.markPaymentStatus(row.paymentNumber, "success");
 	}
-	if (io.store.outboxHas(key) || !io.store.within23h()) {
+	if (silent || io.store.outboxHas(key) || !io.store.within23h()) {
 		io.store.markOutbox(key);
 		return { sent: false };
 	}
@@ -742,6 +817,7 @@ const handleExternalClaim = async (
 	turnId: string,
 	opts: {
 		orderNumber?: string;
+		paymentNumber?: string;
 		phone?: string;
 		receiptAmount?: number;
 		receiptUrl?: string;
@@ -749,25 +825,29 @@ const handleExternalClaim = async (
 		total?: number;
 	},
 ): Promise<string> => {
-	await io.sendPart(`${turnId}:ext_claim`, { message: CLAIM_ACK });
+	const confirmed = await tryAutoConfirmReceipt(io, opts);
+	await io.sendPart(`${turnId}:ext_claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
 	if (opts.replyText) {
 		await io.sendPart(`${turnId}:claim_reply`, { message: opts.replyText });
 	}
 	const phone = opts.phone ?? io.store.checkout().phone;
-	const extraLines = [
-		...(opts.orderNumber && opts.total
-			? [`Захиалга: №${opts.orderNumber} · ${mnt(opts.total)}`]
-			: []),
-		...(phone ? [`Утас: ${phone}`] : []),
-		...(opts.receiptAmount ? [`Баримтын дүн: ${mnt(opts.receiptAmount)}`] : []),
-		...(opts.receiptUrl ? [`Баримт: ${opts.receiptUrl}`] : []),
-	];
 	await sendExternalPaymentAlert(
 		io,
 		`${turnId}:ext_claim_alert`,
-		"external_transfer_claim",
-		extraLines,
+		confirmed ? "receipt_auto_confirmed" : "external_transfer_claim",
+		buildClaimAlertLines({ ...opts, phone }),
 	);
+	if (confirmed && opts.paymentNumber !== undefined) {
+		log({
+			action: "receipt_confirmed",
+			claimed: 1,
+			event: "payment",
+			payment_number: opts.paymentNumber,
+			status: "success",
+			thread: io.thread,
+		});
+		return "payment_external_confirmed";
+	}
 	return "payment_external_claimed";
 };
 
@@ -875,6 +955,7 @@ export const dispatchPaymentAction = async (
 	if (action.kind === "external_claim") {
 		return handleExternalClaim(io, turnId, {
 			orderNumber: action.orderNumber,
+			paymentNumber: action.paymentNumber,
 			phone: action.phone,
 			receiptAmount: action.receiptAmount,
 			receiptUrl,
