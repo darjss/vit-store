@@ -29,7 +29,6 @@ import { generateOrderNumber, generatePaymentNumber } from "~/lib/utils";
 import { getAverageCostOfProduct } from "~/queries/payments";
 import {
 	isOrderHoldingStock,
-	isVoidOrderStatus,
 	type OrderStockTransitionPlan,
 	planOrderStockTransition,
 } from "./order-transition";
@@ -556,29 +555,38 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 					const deletedDetails = (
 						await orderQueries.admin.getOrderDetailsByOrderIdTx(tx, input.id)
 					).filter((d) => d.deletedAt !== null);
-					await orderQueries.admin.restoreOrderTx(tx, input.id, {
-						restoreSales: !isVoidOrderStatus(existingOrder.status),
-					});
+					await orderQueries.admin.restoreOrderTx(tx, input.id);
 					const latestPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(
 						tx,
 						input.id,
 					);
-					const shouldDeductStock = isOrderHoldingStock(
-						existingOrder.status,
-						latestPayment?.status,
-					);
-					if (shouldDeductStock) {
+					const shouldHoldStock = isOrderHoldingStock(existingOrder.status, latestPayment?.status);
+					if (shouldHoldStock) {
 						for (const d of deletedDetails) {
-							const transition = await productQueries.admin.updateStockTx(
-								tx,
-								d.productId,
-								d.quantity,
-								"minus",
-							);
-							if (transition) {
-								stockTransitions.push(transition);
+							const transition = await applyStockTransition(tx, {
+								delta: -d.quantity,
+								productId: d.productId,
+								requireActive: true,
+								requireNonNegative: true,
+							});
+							if (!transition) {
+								throw new TRPCError({
+									code: "CONFLICT",
+									message: "Барааны үлдэгдэл хүрэлцэхгүй тул захиалгыг сэргээх боломжгүй",
+								});
 							}
+							stockTransitions.push(transition);
 						}
+						await orderQueries.admin.softDeleteOrderSalesTx(tx, input.id);
+						await insertOrderSalesTx(
+							tx,
+							input.id,
+							deletedDetails.map((d) => ({
+								price: d.price ?? d.productPrice,
+								productId: d.productId,
+								quantity: d.quantity,
+							})),
+						);
 					}
 					return stockTransitions;
 				});
@@ -591,6 +599,9 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 				});
 				return { message: "Order restored successfully" };
 			} catch (error) {
+				if (error instanceof TRPCError) {
+					throw error;
+				}
 				ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
 					event: "admin.order_restore_failed",
 					orderId: input.id,
@@ -672,9 +683,25 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 						order.address,
 						order.notes,
 					);
-					await orderQueries.admin.updateOrderStatus(order.id, "shipped", {
-						addressZoneId: input.addressZoneId,
-						deliveryProvider: "tu-delivery",
+					await db().transaction(async (tx) => {
+						const current = await orderQueries.admin.getOrderForUpdateTx(tx, order.id);
+						if (!current || current.deletedAt !== null) {
+							throw new TRPCError({
+								code: "NOT_FOUND",
+								message: "Захиалга олдсонгүй",
+							});
+						}
+						if (current.status !== "pending") {
+							throw new TRPCError({
+								code: "CONFLICT",
+								message: `Захиалгын төлөв өөрчлөгдсөн байна (${current.status})`,
+							});
+						}
+						await orderQueries.admin.updateOrderStatusTx(tx, order.id, "shipped", {
+							addressZoneId: input.addressZoneId,
+							deliveryProvider: "tu-delivery",
+							fromStatus: "pending",
+						});
 					});
 					ctx.log.info("order.status_changed", {
 						order_status: "shipped",

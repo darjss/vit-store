@@ -17,6 +17,7 @@ import { recordConsumedKhaanTransaction } from "~/lib/payments/consumed-transact
 import { applyStockTransition } from "~/lib/stock/transition";
 import type { TransactionType } from "~/lib/types";
 import type { paymentProvider, paymentStatus } from "~/lib/utils";
+import { isVoidOrderStatus } from "~/routers/admin/order-transition";
 
 type PaymentProviderType = (typeof paymentProvider)[number];
 type PaymentStatusType = (typeof paymentStatus)[number];
@@ -364,6 +365,31 @@ export const paymentQueries = {
 			consumedKhaanTransactions?: Array<{ fingerprint: string }>,
 		) {
 			const confirmed = await db().transaction(async (tx) => {
+				// Lock the owning order row BEFORE flipping payment status or deducting
+				// stock so concurrent admin cancel/refund/delete cannot race with payment
+				// confirmation and void/deleted orders never deduct stock or book sales.
+				const [paymentRow] = await tx
+					.select({ id: PaymentsTable.id, orderId: PaymentsTable.orderId })
+					.from(PaymentsTable)
+					.where(
+						and(eq(PaymentsTable.paymentNumber, paymentNumber), isNull(PaymentsTable.deletedAt)),
+					);
+				if (!paymentRow) {
+					return false;
+				}
+				const [order] = await tx
+					.select({
+						deletedAt: OrdersTable.deletedAt,
+						id: OrdersTable.id,
+						status: OrdersTable.status,
+					})
+					.from(OrdersTable)
+					.where(eq(OrdersTable.id, paymentRow.orderId))
+					.for("update");
+				if (!order || order.deletedAt !== null || isVoidOrderStatus(order.status)) {
+					return false;
+				}
+
 				// Record consumed Khaan fingerprints BEFORE the status flip and
 				// regardless of whether THIS call wins the flip. A concurrent
 				// admin confirm may flip status→success first, causing the UPDATE
