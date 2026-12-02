@@ -71,6 +71,7 @@ export const paymentActionSchema = v.variant("kind", [
 	v.object({
 		kind: v.literal("external_claim"),
 		orderNumber: v.optional(v.string()),
+		paymentNumber: v.optional(v.string()),
 		phone: v.optional(v.string()),
 		receiptAmount: v.optional(v.number()),
 		replyText: v.optional(v.string()),
@@ -234,6 +235,8 @@ const findCustomerPhone = (deps: ToolDeps): string | undefined => {
 type DbOrderLookup = {
 	items: Array<{ name: string; price: number; qty: number }>;
 	orderNumber: string;
+	paymentNumber: string | null;
+	paymentProvider: string | null;
 	paymentStatus: string;
 	phone: string;
 	total: number;
@@ -248,6 +251,7 @@ const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbO
 		const res = await client.order.getPaginatedOrders.query(
 			{
 				createdAfter: new Date(Date.now() - FOURTEEN_DAYS_MS),
+				includeAllStatuses: true,
 				page: 1,
 				pageSize: 10,
 				searchTerm: phone,
@@ -262,6 +266,8 @@ const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbO
 			.map((o) => ({
 				items: o.products.map((p) => ({ name: p.name, price: p.price, qty: p.quantity })),
 				orderNumber: o.orderNumber,
+				paymentNumber: o.paymentNumber,
+				paymentProvider: o.paymentProvider,
 				paymentStatus: o.paymentStatus,
 				phone,
 				total: o.total,
@@ -377,9 +383,14 @@ const resolveNoPendingPayment = async (
 	if (input.kind === "claim") {
 		const unpaidDb = dbOrders.filter((o) => o.paymentStatus !== "success");
 		const single = unpaidDb.length === 1 ? unpaidDb[0] : undefined;
+		const paymentNumber =
+			single?.paymentProvider === "transfer" && single.paymentNumber !== null
+				? single.paymentNumber
+				: undefined;
 		return {
 			kind: "external_claim",
 			orderNumber: single?.orderNumber,
+			paymentNumber,
 			phone,
 			receiptAmount: input.receiptAmount,
 			replyText: input.cleanReply,
