@@ -46,9 +46,24 @@ const sendToAdmins = async (
 	return { ok: failed === undefined, status: failed ?? statuses[0] };
 };
 
+const TELEGRAM_CALLBACK_MAX_BYTES = 64;
+export const RESUME_BUTTON_TEXT = "🤖 Bot руу буцаах";
+
 const conversationIdFromThread = (threadId: string): string => {
 	const parts = threadId.split(":");
 	return parts.at(-1) ?? threadId;
+};
+
+// Full threadId ("zernio:<24-byte-acc>:<convId>") with "resume:" prefix can hit
+// Telegram's 64-byte callback_data limit, so encode the compact conversation id
+// and resolve it back through Ingress.resolveThread().
+export const resumeCallbackData = (threadId: string): string | undefined => {
+	const convId = conversationIdFromThread(threadId).trim();
+	if (convId.length === 0) {
+		return undefined;
+	}
+	const data = `resume:${convId}`;
+	return new TextEncoder().encode(data).length <= TELEGRAM_CALLBACK_MAX_BYTES ? data : undefined;
 };
 
 // Plain Mongolian operational ping (auto-paid, dispatch notice, packer updates, daily digest).
@@ -64,6 +79,7 @@ export const sendTelegramAlert = async (
 	input: {
 		customerName?: string;
 		extraLines?: Array<string>;
+		includeResumeButton?: boolean;
 		reason: string;
 		recentTexts: Array<string>;
 		tag?: "handoff" | "payment";
@@ -83,10 +99,11 @@ export const sendTelegramAlert = async (
 			.reverse()
 			.map((t) => `> ${t}`),
 	];
-	const convId = conversationIdFromThread(input.threadId);
+	const showResume = input.includeResumeButton ?? tag === "handoff";
+	const callbackData = showResume ? resumeCallbackData(input.threadId) : undefined;
 	const buttons =
-		tag === "handoff" && convId.length > 0 && convId.length <= 50
-			? [[{ callback_data: `resume:${convId}`, text: "✅ Хариулсан · Бот асаах" }]]
+		callbackData !== undefined
+			? [[{ callback_data: callbackData, text: RESUME_BUTTON_TEXT }]]
 			: undefined;
 	return sendToAdmins(env, lines.join("\n"), buttons);
 };

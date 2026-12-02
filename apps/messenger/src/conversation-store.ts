@@ -4,6 +4,7 @@ import * as v from "valibot";
 
 import { zernioMessageEventSchema } from "./admit";
 import type { CartLine } from "./cart";
+import { readControlState, writeControlState, type ThreadControl } from "./control";
 import type { Env } from "./env";
 import type { DeliveryPatch, PaymentAction, ReplyResult } from "./tools";
 
@@ -293,9 +294,16 @@ export class ConversationStore {
 			SELECT key, sent_at FROM outbox ORDER BY sent_at ASC`;
 	}
 
-	isPaused(): boolean {
-		const pausedUntil = Number(this.getMeta("paused_until") ?? "0");
-		return Number.isFinite(pausedUntil) && pausedUntil > Date.now();
+	controlState(now = Date.now()): ThreadControl {
+		return readControlState(this, now);
+	}
+
+	setControlState(next: ThreadControl): void {
+		writeControlState(this, next);
+	}
+
+	isPaused(now = Date.now()): boolean {
+		return this.controlState(now).state !== "bot_active";
 	}
 
 	within23h(now = Date.now()): boolean {
