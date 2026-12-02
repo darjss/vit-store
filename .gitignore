@@ -19,6 +19,7 @@ node_modules
 .astro/
 
 # Temp and working files
+.scratch/
 tmp/
 vit/
 executor.jsonc
