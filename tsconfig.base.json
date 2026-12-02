@@ -14,13 +14,11 @@
 		"forceConsistentCasingInFileNames": true,
 		"isolatedModules": true,
 		"noUncheckedIndexedAccess": false,
-		"noUnusedLocals": false,
-		"noUnusedParameters": false,
-		"noFallthroughCasesInSwitch": false,
-		"noImplicitAny": false,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noFallthroughCasesInSwitch": true,
 		"strictFunctionTypes": false,
-		"noImplicitReturns": false,
-		"noImplicitThis": false,
+		"noImplicitReturns": true,
 		"types": ["node", "@cloudflare/workers-types"],
 		"disableSolutionSearching": true
 	}

@@ -2,8 +2,16 @@ import { TRPCError } from "@trpc/server";
 import { orderQueries, salesQueries } from "@vit/api/queries";
 import { timeRangeSchema } from "@vit/shared/schema";
 import * as v from "valibot";
-import { adminCachedProcedure, baseProcedure, botCachedProcedure, router } from "~/lib/trpc";
-export function buildSalesRouter<P extends typeof baseProcedure>(cachedProc: P) {
+import {
+	adminCachedProcedure,
+	adminProcedure,
+	type baseProcedure,
+	botCachedProcedure,
+	botProcedure,
+	router,
+} from "~/lib/trpc";
+
+export function buildSalesRouter<P extends typeof baseProcedure>(proc: P, cachedProc: P) {
 	return router({
 		analytics: cachedProc.query(async ({ ctx }) => {
 			try {
@@ -51,7 +59,7 @@ export function buildSalesRouter<P extends typeof baseProcedure>(cachedProc: P) 
 		dailySeries: cachedProc
 			.input(v.object({ days: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(400)) }))
 			.query(({ input }) => salesQueries.admin.getDailySeries(input.days)),
-		dashboard: cachedProc.query(async ({ ctx }) => {
+		dashboard: proc.query(async ({ ctx }) => {
 			try {
 				const [
 					salesDaily,
@@ -127,7 +135,7 @@ export function buildSalesRouter<P extends typeof baseProcedure>(cachedProc: P) 
 					});
 				}
 			}),
-		pendingOrders: cachedProc.query(async ({ ctx }) => {
+		pendingOrders: proc.query(async ({ ctx }) => {
 			try {
 				return await orderQueries.admin.getPendingOrders();
 			} catch (error) {
@@ -183,5 +191,5 @@ export function buildSalesRouter<P extends typeof baseProcedure>(cachedProc: P) 
 		}),
 	});
 }
-export const sales = buildSalesRouter(adminCachedProcedure);
-export const salesBot = buildSalesRouter(botCachedProcedure);
+export const sales = buildSalesRouter(adminProcedure, adminCachedProcedure);
+export const salesBot = buildSalesRouter(botProcedure, botCachedProcedure);
