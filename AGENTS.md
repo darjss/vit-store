@@ -84,3 +84,20 @@ Do not merge a lint PR whose only diff is config overrides or comment spam.
 - Taps, orders and payments are code paths in `src/conversation.ts`. The model never creates orders or writes totals. Customer-facing fixed text lives in `src/copy.ts` and is owner-approved; do not reword it without asking.
 - Every send goes through `send()` with a deterministic `<turnId>:<part>` idempotency key and the `outbox` table.
 - Local runs: `scripts/capture.ts` stands in for Zernio, `scripts/store-stub.ts` stands in for order and payment writes (never point local runs at production mutations), `scripts/send-event.ts` sends signed events. `scripts/eval/` is the eval harness (TypeScript, runs against the local `wrangler dev` stack). All eval data lives outside every checkout in `~/dev/scratchpad/vit-store/messenger-eval/` (override with `MESSENGER_EVAL_DIR`): Zernio dumps, photos, cases and results. Fresh cases from real traffic: `bun --env-file=<main checkout>/.env.prod scripts/eval/pull-zernio.ts` (defaults to the main page, since yesterday 00:00 UB), then `bun scripts/eval/build-cases.ts`, then `bun scripts/eval/run.ts --cases <EVAL_DIR>/cases-zernio-<date>.jsonl`. The pull is slow (about 10 min for 160 conversations), so run it in the background. Production transcripts with tool calls: the `messenger-transcripts` skill.
+
+### Local ops DuckDB & fast gotchas
+
+- **Use `vit-ops` first for any live ops, chat, order, payment, or LLM tool-call lookup** instead of writing ad-hoc Zernio / Postgres / CF telemetry scripts. A 5-minute `systemd --user` timer (`vit-ops-sync.timer`) incrementally syncs Zernio chats, Messenger DO SQLite transcripts (`/admin/conversations` + `/transcript`), and Postgres `orders_snapshot` (30d) into `~/dev/scratchpad/vit-store/ops.duckdb`:
+  - `vit-ops today [YYYY-MM-DD]` — daily orders, payments, bot vs Mom chats, LLM turns
+  - `vit-ops unpaid [days]` — open unpaid transfer orders joined with chat receipt / Mom thanks signals
+  - `vit-ops phone <8digits>` / `vit-ops thread <convId|name>` — full DB + Zernio + DO tool-call timeline
+  - `vit-ops sql "<query>"` — read-only DuckDB SQL (`zernio_conversations`, `zernio_messages`, `do_threads`, `do_turns`, `do_payments`, `orders_snapshot`)
+  - `vit-ops sync [--full]` — trigger an immediate incremental (or full) sync
+- **Messenger deploy:** run `deploy-messenger` (`~/.local/bin/deploy-messenger`) to fast-forward `~/dev/vit-store` on `main`, run `wrangler deploy` with `~/.config/cf/` creds, and smoke-check `/health`.
+- **Old-order payment backfill:** `bun --env-file=~/dev/vit-store/.env.prod ~/dev/vit-playground/scripts/backfill-paid-orders.ts [--days=10]` runs a read-only dry-run off `ops.duckdb`; pass `--apply` only after owner review.
+- **Gotchas that cause wasted retries:**
+  - Postgres `created_at` is `timestamp without time zone` (stored in UTC): convert with `(created_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Ulaanbaatar'`.
+  - `oxlint` rejects `...(cond ? { k: v } : {})` (`anti-slop/no-conditional-empty-object-spread`), explicit anonymous object types that widen literals (`no-known-value-widening`), and functions with cyclomatic complexity `> 15`.
+  - Cloudflare Workers Observability stores JSON `console.log` lines under `$metadata.type == "cf-worker"` with parsed fields on `event.source` (not `$metadata.message`).
+  - `ADMIN_TOKEN` (for `messenger.amerikvitamin.mn/admin/*`) lives in `~/dev/vit-store/.env.prod`.
+  - Pass `-dark-mode` with `stdin: "ignore"` when invoking `duckdb` non-interactively to avoid its 5s terminal background probe.
