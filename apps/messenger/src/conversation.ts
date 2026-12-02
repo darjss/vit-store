@@ -4,6 +4,13 @@ import * as v from "valibot";
 
 import { zernioMessageEventSchema } from "./admit";
 import { isAffirmativeConfirm, listingKey, parseTransferDonePayload } from "./cart";
+import {
+	HUMAN_IDLE_RESET_MS,
+	transition,
+	withoutFollowupThrottleUpdate,
+	type ControlEffect,
+	type ThreadControl,
+} from "./control";
 import { cartReplace, confirmOrder, handleTap, sendConfirmOrNeed } from "./conversation-checkout";
 import {
 	attachQuotedContext,
@@ -69,14 +76,6 @@ const MAX_STEPS = 5;
 const MAX_ATTEMPTS = 3;
 const REPROCESS_MAX_AGE_MS = 10 * 60_000;
 const FALLBACK_TEXT = "Шалгаад хэлье.";
-const HANDOFF_PAUSE_MS = 12 * 60 * 60_000;
-const PAUSE_FOLLOWUP_ALERT_MS = 15 * 60_000;
-const HUMAN_PAUSE_MS = 2 * 60 * 60_000;
-const HUMAN_LIGHT_PAUSE_MS = 15 * 60_000;
-const LIGHT_HUMAN_GREETING_RE =
-	/^(?:hi|hello|hey|сайн уу|сайн байна уу|sain uu|sain bnu|ok|ок|za|за|бга|бгаа|байгаа|bga|bgaa|iim bn|ийм бнаа?)[.!?,~\s]*$/iu;
-const PAYMENT_URGENT_RE =
-	/(?:данс|мөнгө|шилжүүл|төлбөр|төлсөн|тооцоо|баримт|dans|mungu|mongo|mongoo|shiljuul|tulbur|tolbor|tootsoo|barimt)/iu;
 const HUMAN_SETTLE_MS = 15_000;
 const DUP_REPLY_WINDOW_MS = 15_000;
 const lastReplySigSchema = v.object({ at: v.number(), sig: v.string() });
@@ -86,14 +85,6 @@ const META_AUTO_REPLIES = new Set([
 ]);
 const isMetaAutoReply = (text: string | undefined): boolean =>
 	text !== undefined && META_AUTO_REPLIES.has(text.trim().toLowerCase());
-
-const isLightHumanReply = (m: ListedMessage): boolean => {
-	const text = m.message?.trim() ?? "";
-	if (text.length === 0) {
-		return true;
-	}
-	return text.length <= 20 && LIGHT_HUMAN_GREETING_RE.test(text);
-};
 
 const isHumanOutgoing = (m: ListedMessage, floorAt: number, now: number): number | undefined => {
 	if (m.direction !== "outgoing" || isMetaAutoReply(m.message)) {
@@ -109,14 +100,31 @@ const isHumanOutgoing = (m: ListedMessage, floorAt: number, now: number): number
 		: undefined;
 };
 
-const followupReasonFor = (pauseKind: "handoff" | "human", hasPhoto: boolean): string =>
-	pauseKind === "human"
-		? hasPhoto
-			? "human_pause_followup_photo"
-			: "human_pause_followup"
-		: hasPhoto
-			? "handoff_followup_photo"
-			: "handoff_followup";
+const latestHumanOutgoingAt = (
+	messages: Array<ListedMessage>,
+	floorAt: number,
+	now: number,
+): number | undefined => {
+	let latest: number | undefined;
+	for (const m of messages) {
+		const at = isHumanOutgoing(m, floorAt, now);
+		if (at !== undefined && (latest === undefined || at > latest)) {
+			latest = at;
+		}
+	}
+	return latest;
+};
+
+const compatPausedUntil = (control: ThreadControl): string | null =>
+	control.state === "human_active"
+		? String(Math.max(control.lastHumanAt, control.lastCustomerAt) + HUMAN_IDLE_RESET_MS)
+		: null;
+
+const parseTapPayload = (item: InboundItem): string | undefined => {
+	const raw = v.safeParse(inboundRawSchema, item.raw ?? {});
+	const metadata = raw.success ? raw.output.metadata : undefined;
+	return metadata?.postbackPayload ?? metadata?.quickReplyPayload;
+};
 
 const followupPayload = (
 	item: InboundItem | undefined,
@@ -257,9 +265,11 @@ export class Conversation extends Agent<Env> {
 	// ─── Admin RPCs ──────────────────────────────────────────────────────────
 
 	adminSnapshot() {
+		const control = this.store.controlState();
 		return {
 			cart: this.store.cartLines(),
 			checkout: this.store.checkout(),
+			control,
 			inbox: this.store
 				.allInboxRows()
 				.map(({ at, attempts, claimed_at, event_id, seq, status, turn_id }) => ({
@@ -275,19 +285,27 @@ export class Conversation extends Agent<Env> {
 				role: row.role,
 				text: messageText(row.content),
 			})),
-			paused_until: this.store.getMeta("paused_until") ?? null,
+			paused_until: compatPausedUntil(control),
 			payments: this.store.allPayments(),
 		};
 	}
 
 	adminResume() {
-		this.store.deleteMeta("paused_until");
-		this.store.deleteMeta("pause_kind");
-		this.store.deleteMeta("paused_at");
-		this.store.deleteMeta("pause_alert_at");
-		this.store.setMeta("resumed_at", String(Date.now()));
-		this.clearHandoffInIngress();
-		return { resumed: true };
+		const now = Date.now();
+		const current = this.store.controlState(now);
+		const { effects, next } = transition(current, { kind: "admin_return_to_bot" }, now);
+		this.store.setControlState(next);
+		this.applyIngressEffects(effects);
+		if (current.state !== next.state) {
+			log({
+				event: "control_transition",
+				from: current.state,
+				reason: "admin_resume",
+				thread: this.name ?? "",
+				to: next.state,
+			});
+		}
+		return { control: next, resumed: true };
 	}
 
 	async notifyOrderDelivered(input: {
@@ -337,6 +355,7 @@ export class Conversation extends Agent<Env> {
 		return {
 			cart: this.store.cartLines(),
 			checkout: this.store.checkout(),
+			control: this.store.controlState(),
 			inbox,
 			messages: this.store.allMessages(),
 			meta: this.store.allMeta(),
@@ -382,7 +401,8 @@ export class Conversation extends Agent<Env> {
 
 	private async runClaimed(claimed: Array<InboxRow>): Promise<void> {
 		const seqAtStart = this.store.latestSeq();
-		const recentMessages = await this.pauseIfHumanReplied();
+		const zernioSync = await this.syncControlFromZernio();
+		const recentMessages = zernioSync.messages;
 
 		let items: Array<InboundItem> = [];
 		let modelRows: Array<InboxRow> = [];
@@ -419,46 +439,130 @@ export class Conversation extends Agent<Env> {
 				continue;
 			}
 
-			const action = this.classifyRow(seg.row, items.length === 0);
+			const action = await this.routeInboundRow(
+				seg.row,
+				items.length === 0,
+				recentMessages,
+				zernioSync.ok,
+			);
 			if (action.kind === "model") {
 				items.push(action.item);
 				modelRows.push(seg.row);
 				continue;
 			}
 			await flush();
-			if (action.kind !== "claim" && this.store.isPaused()) {
-				await this.notifyPausedFollowup(seg.row);
-				this.store.markInboxDone(seg.row.event_id);
-				continue;
+			if (action.kind === "claim" || !this.store.isPaused()) {
+				await this.runRowAction(seg.row, action);
 			}
-			await this.runRowAction(seg.row, action);
 			this.store.markInboxDone(seg.row.event_id);
 		}
 		await flush();
 	}
 
-	private classifyRow(row: InboxRow, queueEmpty: boolean): RowAction {
+	private async routeInboundRow(
+		row: InboxRow,
+		queueEmpty: boolean,
+		recentMessages: Array<ListedMessage>,
+		allowIdleReset: boolean,
+	): Promise<RowAction> {
 		const item = this.itemFromRow(row);
 		if (item === undefined) {
 			return { kind: "none" };
 		}
-		const raw = v.safeParse(inboundRawSchema, item.raw ?? {});
-		const metadata = raw.success ? raw.output.metadata : undefined;
-		const tapPayload = metadata?.postbackPayload ?? metadata?.quickReplyPayload;
+		const tapPayload = parseTapPayload(item);
 		if (tapPayload !== undefined) {
 			const done = parseTransferDonePayload(tapPayload);
 			if (done !== undefined) {
 				return { kind: "claim", paymentNumber: done };
 			}
-			return this.store.isPaused() ? { kind: "none" } : { kind: "tap", payload: tapPayload };
 		}
-		if (this.store.isPaused()) {
+		const allowBotTurn = await this.handleCustomerControlEvent(
+			row,
+			item,
+			recentMessages,
+			allowIdleReset,
+		);
+		if (!allowBotTurn) {
 			return { kind: "none" };
+		}
+		if (tapPayload !== undefined) {
+			return { kind: "tap", payload: tapPayload };
 		}
 		if (this.shouldAffirmativeConfirm(item, queueEmpty)) {
 			return { kind: "affirmative_confirm" };
 		}
 		return { item, kind: "model" };
+	}
+
+	private async handleCustomerControlEvent(
+		row: InboxRow,
+		item: InboundItem,
+		recentMessages: Array<ListedMessage>,
+		allowIdleReset: boolean,
+	): Promise<boolean> {
+		const now = Date.now();
+		const current = this.store.controlState(now);
+		const hasPhoto = (item.attachments ?? []).some((a) => a.type === "image" && Boolean(a.url));
+		const { effects, next } = transition(
+			current,
+			{ allowIdleReset, hasPhoto, kind: "customer_message", text: item.text },
+			now,
+		);
+		const hasFollowupAlert = effects.some((e) => e.kind === "send_followup_alert");
+		if (!hasFollowupAlert && next !== current) {
+			this.store.setControlState(next);
+		}
+		if (current.state !== next.state) {
+			log({
+				event: "control_transition",
+				from: current.state,
+				reason: next.state === "bot_active" ? next.resumedBy : undefined,
+				thread: this.name ?? "",
+				to: next.state,
+			});
+		}
+		const { alertFailed, runBotTurn } = await this.executeCustomerEffects(
+			effects,
+			row,
+			item,
+			recentMessages,
+			now,
+		);
+		if (hasFollowupAlert) {
+			const persisted = alertFailed ? withoutFollowupThrottleUpdate(current, next) : next;
+			if (persisted !== current) {
+				this.store.setControlState(persisted);
+			}
+		}
+		return runBotTurn;
+	}
+
+	private async executeCustomerEffects(
+		effects: Array<ControlEffect>,
+		row: InboxRow,
+		item: InboundItem,
+		recentMessages: Array<ListedMessage>,
+		now: number,
+	): Promise<{ alertFailed: boolean; runBotTurn: boolean }> {
+		let runBotTurn = false;
+		let alertFailed = false;
+		for (const effect of effects) {
+			if (effect.kind === "run_bot_turn") {
+				runBotTurn = true;
+			} else if (effect.kind === "clear_handoff_in_ingress") {
+				this.clearHandoffInIngress();
+			} else if (effect.kind === "record_handoff_in_ingress") {
+				this.recordHandoffInIngress(effect.reason, effect.summary);
+			} else if (effect.kind === "sync_human_messages") {
+				this.syncHumanReplies(recentMessages, this.cutoverAt(), now);
+			} else if (effect.kind === "send_followup_alert") {
+				const sent = await this.sendFollowupAlert(row, item, effect.reason);
+				if (!sent) {
+					alertFailed = true;
+				}
+			}
+		}
+		return { alertFailed, runBotTurn };
 	}
 
 	private shouldAffirmativeConfirm(item: InboundItem, queueEmpty: boolean): boolean {
@@ -862,6 +966,37 @@ export class Conversation extends Agent<Env> {
 
 	// ─── Shared helpers ──────────────────────────────────────────────────────
 
+	private async sendHandoffAlert(
+		reason: string,
+		alertKey: string,
+		extraLines?: Array<string>,
+	): Promise<{
+		alert: "already_sent" | "failed" | "not_configured" | "sent";
+		alertStatus?: number;
+	}> {
+		if (this.store.outboxHas(alertKey)) {
+			return { alert: "already_sent" };
+		}
+		const result = await sendTelegramAlert(this.env, {
+			customerName: this.store.getMeta("customer_name"),
+			extraLines,
+			reason,
+			recentTexts: this.store.recentCustomerTexts(10),
+			threadId: this.name ?? "",
+		}).catch(() => undefined);
+		if (result === undefined) {
+			return { alert: "failed" };
+		}
+		if (!result.ok) {
+			return {
+				alert: result.status === undefined ? "not_configured" : "failed",
+				alertStatus: result.status,
+			};
+		}
+		this.store.markOutbox(alertKey);
+		return { alert: "sent" };
+	}
+
 	private async handoffToAdmin(
 		reason: string,
 		sendKey: string,
@@ -869,36 +1004,26 @@ export class Conversation extends Agent<Env> {
 	): Promise<void> {
 		this.store.clearLastOutbound();
 		await this.io().sendPart(sendKey, { message: HANDOFF });
-		const alertKey = `${sendKey}:alert`;
-		let alert: "already_sent" | "failed" | "not_configured" | "sent";
-		let alertStatus: number | undefined;
-		if (this.store.outboxHas(alertKey)) {
-			alert = "already_sent";
-		} else {
-			const recentTexts = this.store.recentCustomerTexts(10);
-			const result = await sendTelegramAlert(this.env, {
-				customerName: this.store.getMeta("customer_name"),
-				extraLines,
-				reason,
-				recentTexts,
-				threadId: this.name ?? "",
-			}).catch(() => undefined);
-			if (result === undefined) {
-				alert = "failed";
-			} else if (!result.ok) {
-				alert = result.status === undefined ? "not_configured" : "failed";
-				alertStatus = result.status;
-			} else {
-				this.store.markOutbox(alertKey);
-				alert = "sent";
-			}
-		}
+		const { alert, alertStatus } = await this.sendHandoffAlert(
+			reason,
+			`${sendKey}:alert`,
+			extraLines,
+		);
 		const now = Date.now();
-		this.store.setMeta("paused_until", String(now + HANDOFF_PAUSE_MS));
-		this.store.setMeta("pause_kind", "handoff");
-		this.store.setMeta("paused_at", String(now));
-		this.store.setMeta("pause_alert_at", String(now));
-		this.recordHandoffInIngress(reason, extraLines);
+		const summary = extraLines?.[0] ?? this.store.recentCustomerTexts(1)[0] ?? "";
+		const current = this.store.controlState(now);
+		const { effects, next } = transition(current, { kind: "bot_escalated", reason, summary }, now);
+		this.store.setControlState(next);
+		this.applyIngressEffects(effects);
+		if (current.state !== next.state) {
+			log({
+				event: "control_transition",
+				from: current.state,
+				reason,
+				thread: this.name ?? "",
+				to: next.state,
+			});
+		}
 		const fields = {
 			alert,
 			alert_status: alertStatus,
@@ -923,44 +1048,26 @@ export class Conversation extends Agent<Env> {
 		await this.handoffToAdmin(reason, `${turnId}:handoff`, extraLines);
 	}
 
-	private shouldThrottleFollowup(
-		payload: { photoUrl?: string; text?: string },
-		now: number,
-	): boolean {
-		if (payload.photoUrl || PAYMENT_URGENT_RE.test(payload.text ?? "")) {
+	private async sendFollowupAlert(
+		row: InboxRow,
+		item: InboundItem,
+		reason: string,
+	): Promise<boolean> {
+		const alertKey = `followup:${row.event_id}`;
+		if (this.store.outboxHas(alertKey)) {
+			return true;
+		}
+		const payload = followupPayload(item);
+		if (payload === undefined) {
 			return false;
 		}
-		const lastAlertAt = Number(this.store.getMeta("pause_alert_at") ?? "0");
-		return now - lastAlertAt < PAUSE_FOLLOWUP_ALERT_MS;
-	}
-
-	private async notifyPausedFollowup(row: InboxRow): Promise<void> {
-		const pauseKind = this.store.getMeta("pause_kind");
-		if (pauseKind !== "handoff" && pauseKind !== "human") {
-			return;
+		const extraLines: Array<string> = [];
+		if (payload.text) {
+			extraLines.push(`Шинэ мессеж: ${payload.text.slice(0, 300)}`);
 		}
-		const payload = followupPayload(this.itemFromRow(row));
-		const now = Date.now();
-		const alertKey = `followup:${row.event_id}`;
-		if (
-			payload === undefined ||
-			this.shouldThrottleFollowup(payload, now) ||
-			this.store.outboxHas(alertKey)
-		) {
-			return;
+		if (payload.photoUrl) {
+			extraLines.push(`Зураг: ${payload.photoUrl}`);
 		}
-		if (pauseKind === "handoff") {
-			const humanReply = await this.latestHumanReplySincePause(now);
-			if (humanReply !== undefined) {
-				this.applyHumanPauseAfterHandoff(humanReply.humanAt, humanReply.messages, now);
-				return;
-			}
-		}
-		const reason = followupReasonFor(pauseKind, Boolean(payload.photoUrl));
-		const extraLines = [
-			...(payload.text ? [`Шинэ мессеж: ${payload.text.slice(0, 300)}`] : []),
-			...(payload.photoUrl ? [`Зураг: ${payload.photoUrl}`] : []),
-		];
 		const res = await sendTelegramAlert(this.env, {
 			customerName: this.store.getMeta("customer_name"),
 			extraLines,
@@ -970,16 +1077,16 @@ export class Conversation extends Agent<Env> {
 		}).catch(() => undefined);
 		if (res?.ok) {
 			this.store.markOutbox(alertKey);
-			this.store.setMeta("pause_alert_at", String(now));
+			return true;
 		}
+		return false;
 	}
 
-	private recordHandoffInIngress(reason: string, extraLines?: Array<string>): void {
+	private recordHandoffInIngress(reason: string, summary: string): void {
 		const threadId = this.name ?? "";
 		if (!threadId) {
 			return;
 		}
-		const summary = extraLines?.[0] ?? this.store.recentCustomerTexts(1)[0] ?? "";
 		const customerName = this.store.getMeta("customer_name") ?? "";
 		this.ctx.waitUntil(
 			getAgentByName(this.env.Ingress, "default")
@@ -1000,61 +1107,41 @@ export class Conversation extends Agent<Env> {
 		);
 	}
 
-	private applyHumanPauseAfterHandoff(
-		humanAt: number,
-		messages: Array<ListedMessage>,
-		now: number,
-	): void {
-		const pausedAt = Number(this.store.getMeta("paused_at") ?? "0");
-		this.syncHumanReplies(messages, Number.isFinite(pausedAt) ? pausedAt : 0, now);
-		this.store.setMeta("pause_kind", "human");
-		this.store.setMeta("paused_at", String(humanAt));
-		this.store.setMeta("paused_until", String(humanAt + HUMAN_PAUSE_MS));
-		this.clearHandoffInIngress();
+	private cutoverAt(): number {
+		const raw = this.env.CUTOVER_AT ? Date.parse(this.env.CUTOVER_AT) : 0;
+		return Number.isFinite(raw) ? raw : 0;
 	}
 
-	private async latestHumanReplySincePause(
-		now: number,
-	): Promise<{ humanAt: number; messages: Array<ListedMessage> } | undefined> {
-		const pausedAt = Number(this.store.getMeta("paused_at") ?? "0");
-		if (!Number.isFinite(pausedAt) || pausedAt <= 0) {
-			return undefined;
+	private humanReplyFloor(control: ThreadControl): number {
+		const cutover = this.cutoverAt();
+		if (control.state === "human_required") {
+			return Math.max(control.since, cutover);
 		}
-		const io = this.io();
-		try {
-			const messages = await listMessages(
-				this.env,
-				io.conversationId,
-				io.accountId,
-				20,
-				AbortSignal.timeout(3000),
-			);
-			const humanAt = messages
-				.map((m) => isHumanOutgoing(m, pausedAt, now))
-				.find((at): at is number => at !== undefined);
-			return humanAt === undefined ? undefined : { humanAt, messages };
-		} catch {
-			return undefined;
+		if (control.state === "human_active") {
+			return Math.max(control.lastHumanAt, cutover);
+		}
+		return Math.max(control.resumedAt ?? 0, cutover);
+	}
+
+	private applyIngressEffects(effects: Array<ControlEffect>): void {
+		for (const effect of effects) {
+			if (effect.kind === "clear_handoff_in_ingress") {
+				this.clearHandoffInIngress();
+			} else if (effect.kind === "record_handoff_in_ingress") {
+				this.recordHandoffInIngress(effect.reason, effect.summary);
+			}
 		}
 	}
 
-	// Pause for 2h when a human admin replies live after cutover, and sync older
-	// post-pause human replies into DO history so the bot never contradicts admin.
-	// If currently paused by a 12h handoff and a human already replied, clamp the
-	// pause down to humanAt + 2h so the bot wakes up cleanly afterward.
-	private async pauseIfHumanReplied(): Promise<Array<ListedMessage>> {
+	// Sync human replies from Zernio into the control FSM and DO history so the
+	// bot yields while a human is active and never contradicts prior human replies.
+	private async syncControlFromZernio(): Promise<{
+		messages: Array<ListedMessage>;
+		ok: boolean;
+	}> {
 		const now = Date.now();
-		if (this.store.isPaused()) {
-			if (this.store.getMeta("pause_kind") !== "handoff") {
-				return [];
-			}
-			const humanReply = await this.latestHumanReplySincePause(now);
-			if (humanReply === undefined) {
-				return [];
-			}
-			this.applyHumanPauseAfterHandoff(humanReply.humanAt, humanReply.messages, now);
-			return humanReply.messages;
-		}
+		const current = this.store.controlState(now);
+		const floorAt = this.humanReplyFloor(current);
 		const io = this.io();
 		try {
 			const messages = await listMessages(
@@ -1064,28 +1151,32 @@ export class Conversation extends Agent<Env> {
 				30,
 				AbortSignal.timeout(3000),
 			);
-			const resumedAt = Number(this.store.getMeta("resumed_at") ?? "0");
-			const cutoverAt = this.env.CUTOVER_AT ? Date.parse(this.env.CUTOVER_AT) : 0;
-			const floorAt = Math.max(resumedAt, Number.isFinite(cutoverAt) ? cutoverAt : 0);
-			this.syncHumanReplies(messages, floorAt, now);
-			const humanMsg = messages.find((m) => isHumanOutgoing(m, floorAt, now) !== undefined);
-			const humanAt = humanMsg === undefined ? undefined : isHumanOutgoing(humanMsg, floorAt, now);
-			const light = humanMsg !== undefined && isLightHumanReply(humanMsg);
-			const pauseMs = light ? HUMAN_LIGHT_PAUSE_MS : HUMAN_PAUSE_MS;
-			if (humanAt === undefined || humanAt + pauseMs <= now) {
-				return messages;
+			const humanAt = latestHumanOutgoingAt(messages, floorAt, now);
+			if (humanAt !== undefined) {
+				const { effects, next } = transition(current, { at: humanAt, kind: "human_replied" }, now);
+				this.store.setControlState(next);
+				this.applyIngressEffects(effects);
+				if (effects.some((e) => e.kind === "sync_human_messages")) {
+					this.syncHumanReplies(messages, this.cutoverAt(), now);
+				}
+				if (current.state !== next.state) {
+					log({
+						event: "control_transition",
+						from: current.state,
+						reason: "human_replied",
+						thread: this.name ?? "",
+						to: next.state,
+					});
+					log({
+						event: "human_pause",
+						human_at: new Date(humanAt).toISOString(),
+						thread: this.name ?? "",
+					});
+				}
+			} else if (current.state === "bot_active") {
+				this.syncHumanReplies(messages, this.cutoverAt(), now);
 			}
-			this.store.setMeta("paused_until", String(humanAt + pauseMs));
-			this.store.setMeta("pause_kind", "human");
-			this.store.setMeta("paused_at", String(humanAt));
-			this.clearHandoffInIngress();
-			log({
-				event: "human_pause",
-				human_at: new Date(humanAt).toISOString(),
-				light,
-				thread: this.name ?? "",
-			});
-			return messages;
+			return { messages, ok: true };
 		} catch (error) {
 			logError({
 				error: errorFields(error),
@@ -1093,7 +1184,7 @@ export class Conversation extends Agent<Env> {
 				thread: this.name ?? "",
 				where: "human_pause",
 			});
-			return [];
+			return { messages: [], ok: false };
 		}
 	}
 
