@@ -12,27 +12,56 @@ const payload = JSON.parse(readFileSync(0, "utf8")) as {
 const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
 const rawCommand = typeof payload.tool_input?.command === "string" ? payload.tool_input.command : "";
 
-// Match shell words only: heredoc bodies and quoted strings (commit messages,
-// file contents) are data.
-const command = rawCommand
-	.replaceAll(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\2(?=\n|$)/gu, "<<$2$3")
-	.replaceAll(/"(?:[^"\\]|\\.)*"|'[^']*'/gu, '""');
+// Strip heredoc bodies and replace quoted strings with placeholders so shell operators
+// inside quotes are ignored while quoted redirect/tee/cd targets are still checked.
+const quotes = new Map<string, string>();
+const withoutHeredocs = rawCommand.replaceAll(
+	/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n\2(?=\n|$)/gu,
+	"<<$2$3",
+);
+const command = withoutHeredocs.replaceAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/gu, (_m, dq, sq) => {
+	const key = `__Q${quotes.size}__`;
+	const value = typeof dq === "string" ? dq.replaceAll(/\\(["\\$`])/gu, "$1") : (sq ?? "");
+	quotes.set(key, value);
+	return key;
+});
 const repo = process.env.CLAUDE_PROJECT_DIR ?? cwd;
 
 const expandHome = (p: string) => p.replace(/^~(?=\/|$)/u, process.env.HOME ?? "~");
+const unquoteToken = (token: string) =>
+	token.replaceAll(/__Q\d+__/gu, (key) => quotes.get(key) ?? "");
+
+const GATE_RE =
+	/\b(?:vp\s+(?:check|lint|fmt|test|run\s+(?:check|test|build))|bun\s+(?:test|run\s+(?:check|check-types|lint|fmt|build|test))|tsc|astro\s+check)\b/u;
 
 let dir = cwd;
-const writeTargets = command.split(/&&|\|\||[;\n]/u).flatMap((segment) => {
+let pipefailEnabled = false;
+let unguardedGatePipe = false;
+
+const segments = command.split(/&&|\|\||[;\n]/u);
+const writeTargets = segments.flatMap((segment) => {
+	if (/\bset\b[^;|&]*-o\s+pipefail\b/u.test(segment)) {
+		pipefailEnabled = true;
+	}
+	if (/\bset\b[^;|&]*\+o\s+pipefail\b/u.test(segment)) {
+		pipefailEnabled = false;
+	}
+	if (GATE_RE.test(segment) && /(?<!\|)\|(?!\|)/u.test(segment) && !pipefailEnabled) {
+		unguardedGatePipe = true;
+	}
+
 	const cd = /^\s*cd\s+(\S+)\s*$/u.exec(segment);
 	if (cd !== null) {
-		dir = resolve(dir, expandHome(cd[1] ?? ""));
+		dir = resolve(dir, expandHome(unquoteToken(cd[1] ?? "")));
 		return [];
 	}
 
-	return [
-		...segment.matchAll(/\bcat\b[^|]*?>{1,2}\s*([^\s"'|<>]+)/gu),
-		...segment.matchAll(/(?:^|\|)\s*tee\s+(?:-a\s+)?([^\s"'|<>]+)/gu),
-	].map((match) => resolve(dir, expandHome(match[1] ?? "")));
+	const redirectTargets = [...segment.matchAll(/(?<![<>])>{1,2}\s*(?!&)([^\s|&;<>]+)/gu)];
+	const teeTargets = [...segment.matchAll(/(?:^|\|)\s*tee\s+(?:-[ai]+\s+)*([^\s|&;<>]+)/gu)];
+	return [...redirectTargets, ...teeTargets]
+		.map((match) => unquoteToken(match[1] ?? ""))
+		.filter((raw) => raw.length > 0 && !raw.startsWith("-"))
+		.map((raw) => resolve(dir, expandHome(raw)));
 });
 
 const insideRepo = (p: string) => p === repo || p.startsWith(`${repo}/`);
@@ -52,14 +81,9 @@ if (/\bsed\b[^|;&]*?\s(?:-[a-zA-Z]*i|--in-place)/u.test(command)) {
 
 const target = writeTargets.find(insideRepo);
 if (target !== undefined) {
-	block(`no cat/tee into ${target}. Write repo files with the Write or Edit tool.`);
+	block(`no shell redirect/tee into ${target}. Write repo files with the Write or Edit tool.`);
 }
 
-if (
-	/\b(?:vp\s+(?:check|lint|fmt|test|run\s+(?:check|test|build))|bun\s+run\s+(?:check|check-types|lint|build))\b(?:[^;&|]|>&)*\|\s*(?:tail|head|grep|rg)\b/u.test(
-		command,
-	) &&
-	!command.includes("pipefail")
-) {
-	block("run check/lint/build gates unpiped (or set -o pipefail) so the exit code is the verdict.");
+if (unguardedGatePipe) {
+	block("run check/lint/build gates unpiped (or set -o pipefail before the pipe) so the exit code is the verdict.");
 }
