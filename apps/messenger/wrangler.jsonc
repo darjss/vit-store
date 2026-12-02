@@ -17,9 +17,8 @@
 	// TELEGRAM_ADMIN_CHAT_ID, TELEGRAM_WEBHOOK_SECRET.
 	"vars": {
 		"BRIDGE_ACCOUNT_ID": "6abf80aecb476a6db0a17892",
-		"BRIDGE_MODE": "shadow",
+		"BRIDGE_MODE": "drafts",
 		"BRIDGE_MODEL": "gpt-6.1-terra",
-		"BRIDGE_SHADOW_TELEGRAM": "false",
 		"CUTOVER_AT": "2026-11-25T10:00:00Z",
 		"MODEL": "gpt-6.1-terra",
 		// The VPC binding pins host and port; this URL's host only sets the

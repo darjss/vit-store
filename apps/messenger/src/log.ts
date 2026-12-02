@@ -80,7 +80,17 @@ export type LogEvent =
 				| "postponed";
 			event: "courier_action";
 			order_number: string;
+			source?: "auto" | "courier";
 			thread?: string;
+	  }
+	| {
+			catalog_total: number;
+			conversation: string;
+			error?: { message: string; name: string };
+			event: "bridge_draft";
+			order_number?: string;
+			outcome: "already_paid" | "auto_imported" | "error" | "total_mismatch";
+			quoted_total: number | null;
 	  }
 	| {
 			error?: { message: string; name: string };

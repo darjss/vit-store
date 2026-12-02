@@ -11,7 +11,6 @@ export interface Env extends Cloudflare.Env {
 	BRIDGE_ACCOUNT_ID?: string;
 	BRIDGE_MODE?: string;
 	BRIDGE_MODEL?: string;
-	BRIDGE_SHADOW_TELEGRAM?: string;
 	Conversation: DurableObjectNamespace<Conversation>;
 	COURIER_TOKEN?: string;
 	CUTOVER_AT?: string;
