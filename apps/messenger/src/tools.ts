@@ -58,6 +58,7 @@ export const paymentActionSchema = v.variant("kind", [
 		kind: v.literal("claim"),
 		paymentNumber: v.string(),
 		receiptAmount: v.optional(v.number()),
+		receiptVerified: v.optional(v.boolean()),
 		replyText: v.optional(v.string()),
 	}),
 	v.object({
@@ -74,6 +75,7 @@ export const paymentActionSchema = v.variant("kind", [
 		paymentNumber: v.optional(v.string()),
 		phone: v.optional(v.string()),
 		receiptAmount: v.optional(v.number()),
+		receiptVerified: v.optional(v.boolean()),
 		replyText: v.optional(v.string()),
 		total: v.optional(v.number()),
 	}),
@@ -128,6 +130,7 @@ export const paymentInputSchema = v.object({
 		v.pipe(v.array(v.pipe(v.number(), v.integer(), v.minValue(1))), v.maxLength(6)),
 	),
 	receiptAmount: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1))),
+	receiptVerified: v.optional(v.boolean()),
 	replyText: v.optional(v.pipe(v.string(), v.maxLength(120))),
 });
 
@@ -373,6 +376,7 @@ const resolveNoPendingPayment = async (
 		needsTotal?: boolean;
 		quotedProductIds?: Array<number>;
 		receiptAmount?: number;
+		receiptVerified?: boolean;
 	},
 ): Promise<PaymentAction> => {
 	if (isRecentSameOrderPayment(deps.latestPayment(), input.kind, input.receiptAmount)) {
@@ -393,6 +397,7 @@ const resolveNoPendingPayment = async (
 			paymentNumber,
 			phone,
 			receiptAmount: input.receiptAmount,
+			receiptVerified: input.receiptVerified,
 			replyText: input.cleanReply,
 			total: single?.total,
 		};
@@ -513,8 +518,15 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 
 	payment: tool({
 		description:
-			'Төлбөр төлсөн тухай мэдэгдэл ("claim", баримтын зураг эсвэл "шилжүүлсэн") эсвэл дансны мэдээлэл илгээх ("details", "ирсэн, данс нь?"). Хэрэглэгч үнийн дүн/нийт хэд болохыг давхар асуусан бол needsTotal: true. Системд захиалгагүй ч хэрэглэгч яг авсан бараагаа тодорхой нэрлэсэн бөгөөд хямдрал тохироогүй бол search_products-аас олдсон id-г quotedProductIds-д дамжуул. Баримттай хамт асуулт бичсэн бол товч хариуг replyText-д бич.',
-		execute: async ({ kind, needsTotal, quotedProductIds, receiptAmount, replyText }) => {
+			'Төлбөр төлсөн тухай мэдэгдэл ("claim", баримтын зураг эсвэл "шилжүүлсэн") эсвэл дансны мэдээлэл илгээх ("details", "ирсэн, данс нь?"). Хэрэглэгч үнийн дүн/нийт хэд болохыг давхар асуусан бол needsTotal: true. Системд захиалгагүй ч хэрэглэгч яг авсан бараагаа тодорхой нэрлэсэн бөгөөд хямдрал тохироогүй бол search_products-аас олдсон id-г quotedProductIds-д дамжуул. Зөвхөн хавсаргасан зураг нь манай данс (5011147435 / Batdelger) эсвэл StorePay-руу амжилттай шилжүүлсэн жинхэнэ баримт бөгөөд дүн нь тод харагдаж байгаа үед л receiptVerified: true болон receiptAmount-г бөглө (бусад зураг, текстээр мэдэгдсэн бол receiptVerified: false). Баримттай хамт асуулт бичсэн бол товч хариуг replyText-д бич.',
+		execute: async ({
+			kind,
+			needsTotal,
+			quotedProductIds,
+			receiptAmount,
+			receiptVerified,
+			replyText,
+		}) => {
 			const cleanReply = replyText?.trim() || undefined;
 			const pendings = deps.pendingPayments();
 			if (pendings.length === 0) {
@@ -524,6 +536,7 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 					needsTotal,
 					quotedProductIds,
 					receiptAmount,
+					receiptVerified,
 				});
 				return { action, handled: true };
 			}
@@ -537,6 +550,7 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 							kind: "claim",
 							paymentNumber: pending.paymentNumber,
 							receiptAmount,
+							receiptVerified,
 							replyText: cleanReply,
 						}
 					: { kind: "details", paymentNumber: pending.paymentNumber };

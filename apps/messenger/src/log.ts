@@ -104,7 +104,13 @@ export type LogEvent =
 			error?: { message: string; name: string };
 			event: "bridge_paid";
 			order_number?: string;
-			outcome: "ambiguous" | "amount_mismatch" | "confirmed" | "error";
+			outcome:
+				| "already_paid_match"
+				| "ambiguous"
+				| "amount_mismatch"
+				| "confirmed"
+				| "error"
+				| "stale_evidence";
 			payment_number?: string;
 			total?: number;
 	  }

@@ -50,6 +50,11 @@ const messageListSchema = v.looseObject({
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
 const CLAIM_STALE_MS = 2 * 60_000;
+const PAYMENT_CLOCK_SKEW_MS = 10 * 60_000;
+const PAID_ORDER_BEFORE_WINDOW_MS = 30 * 60_000;
+const PAID_ORDER_AFTER_WINDOW_MS = 2 * 60 * 60_000;
+const MAX_RECONCILE_ATTEMPTS = 12;
+const MAX_NO_MATCH_ATTEMPTS = 6;
 const TWELVE_HOURS_MS = 12 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
@@ -171,8 +176,40 @@ const detectMediaType = (buf: Uint8Array): string => {
 	return "image/jpeg";
 };
 
+type PendingPaymentReconcileRow = {
+	attempts: number;
+	confirmed_at_ms: number;
+	conversation_id: string;
+	created_at: number;
+	evidence_key: string;
+	last_error: string | null;
+	observed_amount: number;
+	order_confirmed_at_ms: number;
+	phone: string;
+	updated_at: number;
+};
+
+const toTimestampMs = (value: Date | string): number =>
+	value instanceof Date ? value.getTime() : Date.parse(value);
+
+const isPositiveAmount = (value: number | null): value is number =>
+	value !== null && Number.isFinite(value) && value > 0;
+
+const confirmedAdminMessage = (
+	messages: Array<ChatMessage>,
+	order: ExtractedOrder,
+): ChatMessage | undefined => {
+	if (!order.adminConfirmedPayment || order.adminConfirmedPaymentMsg === null || order.cancelled) {
+		return undefined;
+	}
+	const msg = messages[order.adminConfirmedPaymentMsg];
+	return msg?.direction === "outgoing" ? msg : undefined;
+};
+
 const hashOrders = async (orders: Array<ExtractedOrder>): Promise<string> => {
 	const canonical = orders.map((o) => ({
+		adminConfirmedPayment: o.adminConfirmedPayment,
+		adminConfirmedPaymentMsg: o.adminConfirmedPaymentMsg,
 		cancelled: o.cancelled,
 		confirmedAtMsg: o.confirmedAtMsg,
 		deliveryFee: o.deliveryFee,
@@ -189,6 +226,7 @@ const hashOrders = async (orders: Array<ExtractedOrder>): Promise<string> => {
 };
 
 const summarizeOrder = (o: ExtractedOrder) => ({
+	adminConfirmedPayment: o.adminConfirmedPayment,
 	cancelled: o.cancelled,
 	confirmedAtMsg: o.confirmedAtMsg,
 	deliveryFee: o.deliveryFee,
@@ -290,6 +328,27 @@ export class OrderBridge extends Agent<Env> {
 		if (!columns.has("payment_sent")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN payment_sent INTEGER NOT NULL DEFAULT 0`;
 		}
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS reconciled_payments (
+				evidence_key TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL,
+				order_number TEXT NOT NULL,
+				payment_number TEXT NOT NULL,
+				reconciled_at INTEGER NOT NULL
+			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS pending_payment_reconciles (
+				evidence_key TEXT PRIMARY KEY,
+				conversation_id TEXT NOT NULL,
+				phone TEXT NOT NULL,
+				observed_amount INTEGER NOT NULL,
+				confirmed_at_ms INTEGER NOT NULL,
+				order_confirmed_at_ms INTEGER NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`;
 	}
 
 	async tick(): Promise<{
@@ -308,11 +367,7 @@ export class OrderBridge extends Agent<Env> {
 		}
 		const managedByBot = accountIds(this.env).includes(accountId);
 
-		let watermark = this.getMeta("watermark");
-		if (watermark === null) {
-			watermark = new Date(Date.now() - INITIAL_LOOKBACK_MS).toISOString();
-			this.setMeta("watermark", watermark);
-		}
+		let watermark = this.ensureWatermark();
 		const watermarkMs = Date.parse(watermark);
 
 		const conversations = (await this.listChangedConversations(accountId, watermarkMs)).filter(
@@ -359,6 +414,10 @@ export class OrderBridge extends Agent<Env> {
 					break;
 				}
 			}
+		}
+
+		if (managedByBot) {
+			await this.retryPendingPaymentReconciles();
 		}
 
 		log({
@@ -446,6 +505,16 @@ export class OrderBridge extends Agent<Env> {
 			trackedChats: countRow?.n ?? 0,
 			watermark: this.getMeta("watermark"),
 		};
+	}
+
+	private ensureWatermark(): string {
+		const existing = this.getMeta("watermark");
+		if (existing !== null) {
+			return existing;
+		}
+		const initial = new Date(Date.now() - INITIAL_LOOKBACK_MS).toISOString();
+		this.setMeta("watermark", initial);
+		return initial;
 	}
 
 	private getMeta(key: string): string | null {
@@ -566,6 +635,7 @@ export class OrderBridge extends Agent<Env> {
 		const messages: Array<ChatMessage> = sorted.map((m, msgIndex) => ({
 			at: m.createdAt,
 			direction: m.direction,
+			id: m.id,
 			photos: photosByMsg.get(msgIndex) ?? [],
 			text: (m.message ?? "").trim(),
 		}));
@@ -686,44 +756,201 @@ export class OrderBridge extends Agent<Env> {
 		);
 	}
 
-	// When Mom confirms payment in chat (receipt + "Za bayarlalaa", etc.),
-	// extractOrders marks paymentSent = true. Reconcile that against the
-	// customer's single open unpaid transfer order in Postgres silently so DB
-	// stock and sales stay accurate without sending a duplicate bot reply.
+	// When Mom explicitly confirms payment in chat (outgoing ADMIN reply after receipt),
+	// enqueue durable reconciliation evidence so transient API failures retry on later
+	// ticks and an already-paid order's evidence can never confirm a newer unpaid order.
 	private async reconcilePaidOrders(
 		conversationId: string,
+		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 	): Promise<void> {
+		const now = Date.now();
+		for (const order of orders) {
+			const candidate = this.extractPaymentEvidence(conversationId, messages, order);
+			if (candidate === undefined || this.isEvidenceReconciled(candidate.evidenceKey)) {
+				continue;
+			}
+			void this.sql`
+				INSERT INTO pending_payment_reconciles (
+					evidence_key, conversation_id, phone, observed_amount,
+					confirmed_at_ms, order_confirmed_at_ms, attempts, last_error, created_at, updated_at
+				) VALUES (
+					${candidate.evidenceKey}, ${conversationId}, ${candidate.phone}, ${candidate.observedAmount},
+					${candidate.confirmedAtMs}, ${candidate.orderConfirmedAtMs}, 0, NULL, ${now}, ${now}
+				)
+				ON CONFLICT (evidence_key) DO NOTHING`;
+		}
+		await this.retryPendingPaymentReconciles(conversationId);
+	}
+
+	private extractPaymentEvidence(
+		conversationId: string,
+		messages: Array<ChatMessage>,
+		order: ExtractedOrder,
+	):
+		| {
+				confirmedAtMs: number;
+				evidenceKey: string;
+				observedAmount: number;
+				orderConfirmedAtMs: number;
+				phone: string;
+		  }
+		| undefined {
+		const confirmedMsg = confirmedAdminMessage(messages, order);
+		if (confirmedMsg === undefined || order.phone === null) {
+			return undefined;
+		}
+		const phone = normalizePhone(order.phone);
+		const observedAmount = order.paidAmount ?? order.quotedTotal;
+		if (!PHONE_RE.test(phone) || !isPositiveAmount(observedAmount)) {
+			return undefined;
+		}
+		const confirmedAtMs = Date.parse(confirmedMsg.at);
+		const orderConfirmedAtMs = Date.parse(messages[order.confirmedAtMsg]?.at ?? confirmedMsg.at);
+		if (!Number.isFinite(confirmedAtMs) || !Number.isFinite(orderConfirmedAtMs)) {
+			return undefined;
+		}
+		return {
+			confirmedAtMs,
+			evidenceKey: `${conversationId}:${confirmedMsg.id ?? confirmedMsg.at}`,
+			observedAmount: Math.round(observedAmount),
+			orderConfirmedAtMs,
+			phone,
+		};
+	}
+
+	private isEvidenceReconciled(evidenceKey: string): boolean {
+		const [row] = this.sql<{ evidence_key: string }>`
+			SELECT evidence_key FROM reconciled_payments WHERE evidence_key = ${evidenceKey} LIMIT 1`;
+		return row !== undefined;
+	}
+
+	private markEvidenceReconciled(
+		evidenceKey: string,
+		conversationId: string,
+		orderNumber: string,
+		paymentNumber: string,
+		now: number,
+	): void {
+		void this.sql`
+			INSERT INTO reconciled_payments (
+				evidence_key, conversation_id, order_number, payment_number, reconciled_at
+			) VALUES (${evidenceKey}, ${conversationId}, ${orderNumber}, ${paymentNumber}, ${now})
+			ON CONFLICT (evidence_key) DO NOTHING`;
+		void this.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${evidenceKey}`;
+	}
+
+	private async retryPendingPaymentReconciles(conversationId?: string): Promise<void> {
 		const client = botClient(this.env);
 		if (client === undefined) {
 			return;
 		}
 		const now = Date.now();
-		for (const order of orders) {
-			if (order.paymentSent && !order.cancelled && order.phone !== null) {
-				await this.reconcilePaidOrder(client, conversationId, order, now);
-			}
+		const rows =
+			conversationId === undefined
+				? this.sql<PendingPaymentReconcileRow>`
+					SELECT * FROM pending_payment_reconciles ORDER BY created_at ASC LIMIT 20`
+				: this.sql<PendingPaymentReconcileRow>`
+					SELECT * FROM pending_payment_reconciles
+					WHERE conversation_id = ${conversationId} ORDER BY created_at ASC LIMIT 20`;
+		for (const row of rows) {
+			await this.processPendingPaymentReconcile(client, row, now);
 		}
 	}
 
-	private async reconcilePaidOrder(
+	private async processPendingPaymentReconcile(
 		client: NonNullable<ReturnType<typeof botClient>>,
-		conversationId: string,
-		order: ExtractedOrder,
+		row: PendingPaymentReconcileRow,
 		now: number,
 	): Promise<void> {
-		const phone = normalizePhone(order.phone ?? "");
-		if (!PHONE_RE.test(phone)) {
+		if (
+			this.isEvidenceReconciled(row.evidence_key) ||
+			now - row.created_at > SEVENTY_TWO_HOURS_MS ||
+			row.attempts >= MAX_RECONCILE_ATTEMPTS
+		) {
+			void this
+				.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${row.evidence_key}`;
 			return;
 		}
-		const match = await this.findSingleUnpaidTransfer(client, phone, now, conversationId);
-		if (match === undefined) {
+		const lookup = await this.findOrderForPaymentEvidence(client, row, now);
+		if (lookup.kind === "match") {
+			await this.confirmMatchedPayment(client, row, lookup.match, now);
 			return;
 		}
-		const observedAmount = order.paidAmount ?? order.quotedTotal;
-		if (!amountMatchesOrder(observedAmount, match.total)) {
+		this.handleNonMatchLookup(row, lookup, now);
+	}
+
+	private handleNonMatchLookup(
+		row: PendingPaymentReconcileRow,
+		lookup:
+			| { error: unknown; kind: "error" }
+			| { kind: "already_paid_match"; orderNumber: string; paymentNumber: string }
+			| { kind: "ambiguous" }
+			| { kind: "none" }
+			| { kind: "stale_evidence"; orderNumber: string },
+		now: number,
+	): void {
+		if (lookup.kind === "error") {
+			const err = errorFields(lookup.error);
+			this.bumpPendingReconcile(row, err.message, now);
+			logError({
+				conversation: row.conversation_id,
+				error: err,
+				event: "bridge_paid",
+				outcome: "error",
+			});
+			return;
+		}
+		if (lookup.kind === "already_paid_match") {
+			this.markEvidenceReconciled(
+				row.evidence_key,
+				row.conversation_id,
+				lookup.orderNumber,
+				lookup.paymentNumber,
+				now,
+			);
 			log({
-				conversation: conversationId,
+				conversation: row.conversation_id,
+				event: "bridge_paid",
+				order_number: lookup.orderNumber,
+				outcome: "already_paid_match",
+				payment_number: lookup.paymentNumber,
+			});
+			return;
+		}
+		if (lookup.kind === "stale_evidence") {
+			void this
+				.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${row.evidence_key}`;
+			log({
+				conversation: row.conversation_id,
+				event: "bridge_paid",
+				order_number: lookup.orderNumber,
+				outcome: "stale_evidence",
+			});
+			return;
+		}
+		if (lookup.kind === "ambiguous") {
+			log({ conversation: row.conversation_id, event: "bridge_paid", outcome: "ambiguous" });
+		}
+		if (row.attempts + 1 >= MAX_NO_MATCH_ATTEMPTS) {
+			void this
+				.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${row.evidence_key}`;
+		} else {
+			this.bumpPendingReconcile(row, lookup.kind, now);
+		}
+	}
+
+	private async confirmMatchedPayment(
+		client: NonNullable<ReturnType<typeof botClient>>,
+		row: PendingPaymentReconcileRow,
+		match: { orderNumber: string; paymentNumber: string; total: number },
+		now: number,
+	): Promise<void> {
+		if (!amountMatchesOrder(row.observed_amount, match.total)) {
+			void this
+				.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${row.evidence_key}`;
+			log({
+				conversation: row.conversation_id,
 				event: "bridge_paid",
 				order_number: match.orderNumber,
 				outcome: "amount_mismatch",
@@ -737,9 +964,16 @@ export class OrderBridge extends Agent<Env> {
 				{ paymentNumber: match.paymentNumber },
 				{ signal: withTimeout() },
 			);
-			await this.syncPaidThreadSilently(match.orderNumber, phone);
+			this.markEvidenceReconciled(
+				row.evidence_key,
+				row.conversation_id,
+				match.orderNumber,
+				match.paymentNumber,
+				now,
+			);
+			await this.syncPaidThreadSilently(match.orderNumber, row.phone);
 			log({
-				conversation: conversationId,
+				conversation: row.conversation_id,
 				event: "bridge_paid",
 				order_number: match.orderNumber,
 				outcome: "confirmed",
@@ -747,9 +981,11 @@ export class OrderBridge extends Agent<Env> {
 				total: match.total,
 			});
 		} catch (error) {
+			const err = errorFields(error);
+			this.bumpPendingReconcile(row, err.message, now);
 			logError({
-				conversation: conversationId,
-				error: errorFields(error),
+				conversation: row.conversation_id,
+				error: err,
 				event: "bridge_paid",
 				order_number: match.orderNumber,
 				outcome: "error",
@@ -759,45 +995,93 @@ export class OrderBridge extends Agent<Env> {
 		}
 	}
 
-	private async findSingleUnpaidTransfer(
+	private bumpPendingReconcile(row: PendingPaymentReconcileRow, reason: string, now: number): void {
+		void this.sql`
+			UPDATE pending_payment_reconciles
+			SET attempts = attempts + 1, last_error = ${reason.slice(0, 300)}, updated_at = ${now}
+			WHERE evidence_key = ${row.evidence_key}`;
+	}
+
+	private async findOrderForPaymentEvidence(
 		client: NonNullable<ReturnType<typeof botClient>>,
-		phone: string,
+		row: PendingPaymentReconcileRow,
 		now: number,
-		conversationId: string,
-	): Promise<{ orderNumber: string; paymentNumber: string; total: number } | undefined> {
-		const res = await client.order.getPaginatedOrders
-			.query(
+	): Promise<
+		| { error: unknown; kind: "error" }
+		| { kind: "already_paid_match"; orderNumber: string; paymentNumber: string }
+		| { kind: "ambiguous" }
+		| {
+				kind: "match";
+				match: { orderNumber: string; paymentNumber: string; total: number };
+		  }
+		| { kind: "none" }
+		| { kind: "stale_evidence"; orderNumber: string }
+	> {
+		let res: Awaited<ReturnType<typeof client.order.getPaginatedOrders.query>>;
+		try {
+			res = await client.order.getPaginatedOrders.query(
 				{
 					createdAfter: new Date(now - SEVEN_DAYS_MS),
 					includeAllStatuses: true,
 					page: 1,
 					pageSize: 10,
-					searchTerm: phone,
+					searchTerm: row.phone,
 				},
 				{ signal: withTimeout() },
-			)
-			.catch(() => undefined);
-		const unpaid = (res?.orders ?? []).filter(
+			);
+		} catch (error) {
+			return { error, kind: "error" };
+		}
+		const active = res.orders.filter(
 			(o) =>
-				String(o.customerPhone) === phone &&
+				String(o.customerPhone) === row.phone &&
 				o.status !== "cancelled" &&
-				o.status !== "refunded" &&
+				o.status !== "refunded",
+		);
+		const alreadyPaid = active.find((o) => {
+			if (o.paymentStatus !== "success" || !amountMatchesOrder(row.observed_amount, o.total)) {
+				return false;
+			}
+			const createdMs = toTimestampMs(o.createdAt);
+			return (
+				createdMs >= row.order_confirmed_at_ms - PAID_ORDER_BEFORE_WINDOW_MS &&
+				createdMs <= row.order_confirmed_at_ms + PAID_ORDER_AFTER_WINDOW_MS &&
+				createdMs <= row.confirmed_at_ms + PAYMENT_CLOCK_SKEW_MS
+			);
+		});
+		if (alreadyPaid !== undefined) {
+			return {
+				kind: "already_paid_match",
+				orderNumber: alreadyPaid.orderNumber,
+				paymentNumber: alreadyPaid.paymentNumber ?? "",
+			};
+		}
+		const unpaid = active.filter(
+			(o) =>
 				o.paymentProvider === "transfer" &&
 				o.paymentStatus !== "success" &&
 				o.paymentNumber !== null,
 		);
-		if (unpaid.length === 0) {
-			return undefined;
+		const eligible = unpaid.filter(
+			(o) => toTimestampMs(o.createdAt) <= row.confirmed_at_ms + PAYMENT_CLOCK_SKEW_MS,
+		);
+		if (eligible.length === 0) {
+			const newer = unpaid[0];
+			return newer === undefined
+				? { kind: "none" }
+				: { kind: "stale_evidence", orderNumber: newer.orderNumber };
 		}
-		const first = unpaid[0];
-		if (unpaid.length > 1 || first === undefined || first.paymentNumber === null) {
-			log({ conversation: conversationId, event: "bridge_paid", outcome: "ambiguous" });
-			return undefined;
+		const first = eligible[0];
+		if (eligible.length > 1 || first === undefined || first.paymentNumber === null) {
+			return { kind: "ambiguous" };
 		}
 		return {
-			orderNumber: first.orderNumber,
-			paymentNumber: first.paymentNumber,
-			total: first.total,
+			kind: "match",
+			match: {
+				orderNumber: first.orderNumber,
+				paymentNumber: first.paymentNumber,
+				total: first.total,
+			},
 		};
 	}
 
@@ -884,7 +1168,7 @@ export class OrderBridge extends Agent<Env> {
 					messages,
 					orders,
 				);
-				await this.reconcilePaidOrders(input.conversationId, orders);
+				await this.reconcilePaidOrders(input.conversationId, messages, orders);
 			}
 			log({
 				conversation: input.conversationId,
