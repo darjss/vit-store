@@ -4,7 +4,13 @@ import * as v from "valibot";
 
 import { zernioMessageEventSchema } from "./admit";
 import { isAffirmativeConfirm, listingKey, parseTransferDonePayload } from "./cart";
-import { HUMAN_IDLE_RESET_MS, transition, type ControlEffect, type ThreadControl } from "./control";
+import {
+	HUMAN_IDLE_RESET_MS,
+	transition,
+	withoutFollowupThrottleUpdate,
+	type ControlEffect,
+	type ThreadControl,
+} from "./control";
 import { cartReplace, confirmOrder, handleTap, sendConfirmOrNeed } from "./conversation-checkout";
 import {
 	attachQuotedContext,
@@ -395,7 +401,8 @@ export class Conversation extends Agent<Env> {
 
 	private async runClaimed(claimed: Array<InboxRow>): Promise<void> {
 		const seqAtStart = this.store.latestSeq();
-		const recentMessages = await this.syncControlFromZernio();
+		const zernioSync = await this.syncControlFromZernio();
+		const recentMessages = zernioSync.messages;
 
 		let items: Array<InboundItem> = [];
 		let modelRows: Array<InboxRow> = [];
@@ -432,7 +439,12 @@ export class Conversation extends Agent<Env> {
 				continue;
 			}
 
-			const action = await this.routeInboundRow(seg.row, items.length === 0, recentMessages);
+			const action = await this.routeInboundRow(
+				seg.row,
+				items.length === 0,
+				recentMessages,
+				zernioSync.ok,
+			);
 			if (action.kind === "model") {
 				items.push(action.item);
 				modelRows.push(seg.row);
@@ -451,6 +463,7 @@ export class Conversation extends Agent<Env> {
 		row: InboxRow,
 		queueEmpty: boolean,
 		recentMessages: Array<ListedMessage>,
+		allowIdleReset: boolean,
 	): Promise<RowAction> {
 		const item = this.itemFromRow(row);
 		if (item === undefined) {
@@ -463,7 +476,12 @@ export class Conversation extends Agent<Env> {
 				return { kind: "claim", paymentNumber: done };
 			}
 		}
-		const allowBotTurn = await this.handleCustomerControlEvent(row, item, recentMessages);
+		const allowBotTurn = await this.handleCustomerControlEvent(
+			row,
+			item,
+			recentMessages,
+			allowIdleReset,
+		);
 		if (!allowBotTurn) {
 			return { kind: "none" };
 		}
@@ -480,16 +498,18 @@ export class Conversation extends Agent<Env> {
 		row: InboxRow,
 		item: InboundItem,
 		recentMessages: Array<ListedMessage>,
+		allowIdleReset: boolean,
 	): Promise<boolean> {
 		const now = Date.now();
 		const current = this.store.controlState(now);
 		const hasPhoto = (item.attachments ?? []).some((a) => a.type === "image" && Boolean(a.url));
 		const { effects, next } = transition(
 			current,
-			{ hasPhoto, kind: "customer_message", text: item.text },
+			{ allowIdleReset, hasPhoto, kind: "customer_message", text: item.text },
 			now,
 		);
-		if (next !== current) {
+		const hasFollowupAlert = effects.some((e) => e.kind === "send_followup_alert");
+		if (!hasFollowupAlert && next !== current) {
 			this.store.setControlState(next);
 		}
 		if (current.state !== next.state) {
@@ -501,7 +521,20 @@ export class Conversation extends Agent<Env> {
 				to: next.state,
 			});
 		}
-		return this.executeCustomerEffects(effects, row, item, recentMessages, now);
+		const { alertFailed, runBotTurn } = await this.executeCustomerEffects(
+			effects,
+			row,
+			item,
+			recentMessages,
+			now,
+		);
+		if (hasFollowupAlert) {
+			const persisted = alertFailed ? withoutFollowupThrottleUpdate(current, next) : next;
+			if (persisted !== current) {
+				this.store.setControlState(persisted);
+			}
+		}
+		return runBotTurn;
 	}
 
 	private async executeCustomerEffects(
@@ -510,8 +543,9 @@ export class Conversation extends Agent<Env> {
 		item: InboundItem,
 		recentMessages: Array<ListedMessage>,
 		now: number,
-	): Promise<boolean> {
+	): Promise<{ alertFailed: boolean; runBotTurn: boolean }> {
 		let runBotTurn = false;
+		let alertFailed = false;
 		for (const effect of effects) {
 			if (effect.kind === "run_bot_turn") {
 				runBotTurn = true;
@@ -522,10 +556,13 @@ export class Conversation extends Agent<Env> {
 			} else if (effect.kind === "sync_human_messages") {
 				this.syncHumanReplies(recentMessages, this.cutoverAt(), now);
 			} else if (effect.kind === "send_followup_alert") {
-				await this.sendFollowupAlert(row, item, effect.reason);
+				const sent = await this.sendFollowupAlert(row, item, effect.reason);
+				if (!sent) {
+					alertFailed = true;
+				}
 			}
 		}
-		return runBotTurn;
+		return { alertFailed, runBotTurn };
 	}
 
 	private shouldAffirmativeConfirm(item: InboundItem, queueEmpty: boolean): boolean {
@@ -1011,14 +1048,18 @@ export class Conversation extends Agent<Env> {
 		await this.handoffToAdmin(reason, `${turnId}:handoff`, extraLines);
 	}
 
-	private async sendFollowupAlert(row: InboxRow, item: InboundItem, reason: string): Promise<void> {
+	private async sendFollowupAlert(
+		row: InboxRow,
+		item: InboundItem,
+		reason: string,
+	): Promise<boolean> {
 		const alertKey = `followup:${row.event_id}`;
 		if (this.store.outboxHas(alertKey)) {
-			return;
+			return true;
 		}
 		const payload = followupPayload(item);
 		if (payload === undefined) {
-			return;
+			return false;
 		}
 		const extraLines: Array<string> = [];
 		if (payload.text) {
@@ -1036,7 +1077,9 @@ export class Conversation extends Agent<Env> {
 		}).catch(() => undefined);
 		if (res?.ok) {
 			this.store.markOutbox(alertKey);
+			return true;
 		}
+		return false;
 	}
 
 	private recordHandoffInIngress(reason: string, summary: string): void {
@@ -1092,7 +1135,10 @@ export class Conversation extends Agent<Env> {
 
 	// Sync human replies from Zernio into the control FSM and DO history so the
 	// bot yields while a human is active and never contradicts prior human replies.
-	private async syncControlFromZernio(): Promise<Array<ListedMessage>> {
+	private async syncControlFromZernio(): Promise<{
+		messages: Array<ListedMessage>;
+		ok: boolean;
+	}> {
 		const now = Date.now();
 		const current = this.store.controlState(now);
 		const floorAt = this.humanReplyFloor(current);
@@ -1130,7 +1176,7 @@ export class Conversation extends Agent<Env> {
 			} else if (current.state === "bot_active") {
 				this.syncHumanReplies(messages, this.cutoverAt(), now);
 			}
-			return messages;
+			return { messages, ok: true };
 		} catch (error) {
 			logError({
 				error: errorFields(error),
@@ -1138,7 +1184,7 @@ export class Conversation extends Agent<Env> {
 				thread: this.name ?? "",
 				where: "human_pause",
 			});
-			return [];
+			return { messages: [], ok: false };
 		}
 	}
 
