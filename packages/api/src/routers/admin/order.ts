@@ -1,5 +1,4 @@
 import { TRPCError } from "@trpc/server";
-import { eq } from "drizzle-orm";
 import {
 	customerQueries,
 	orderQueries,
@@ -13,20 +12,172 @@ import {
 	timeRangeSchema,
 	updateOrderSchema,
 } from "@vit/shared";
+import type { OrderStatusType } from "@vit/shared/types/order";
 import * as v from "valibot";
-import { PRODUCT_PER_PAGE, paymentStatus } from "~/lib/constants";
-import { adminProcedure, baseProcedure, botProcedure, router } from "~/lib/trpc";
-import { generateOrderNumber, generatePaymentNumber } from "~/lib/utils";
-import { createDelivery, getDeliveryAddressZones } from "~/lib/integrations/delivery";
-import { planPaymentTransition } from "./order-transition";
 import { db } from "~/db/client";
 import { SalesTable } from "~/db/schema";
-import { getAverageCostOfProduct } from "~/queries/payments";
-import { applyStockTransition, type StockTransition } from "~/lib/stock/transition";
-import { scheduleRestockDispatches } from "~/lib/restock";
 import { purgeCatalogCache } from "~/lib/cache/workers-cache";
+import { PRODUCT_PER_PAGE, paymentStatus } from "~/lib/constants";
+import { createDelivery, getDeliveryAddressZones } from "~/lib/integrations/delivery";
 import { trackOrderCreatedServerSide } from "~/lib/integrations/posthog";
 import { trackAdminConfirmedPayment } from "~/lib/payments/transfer-confirmation";
+import { scheduleRestockDispatches } from "~/lib/restock";
+import { applyStockTransition, type StockTransition } from "~/lib/stock/transition";
+import { adminProcedure, type baseProcedure, botProcedure, router } from "~/lib/trpc";
+import type { TransactionType } from "~/lib/types";
+import { generateOrderNumber, generatePaymentNumber } from "~/lib/utils";
+import { getAverageCostOfProduct } from "~/queries/payments";
+import {
+	isOrderHoldingStock,
+	isVoidOrderStatus,
+	type OrderStockTransitionPlan,
+	planOrderStockTransition,
+} from "./order-transition";
+
+async function insertOrderSalesTx(
+	tx: TransactionType,
+	orderId: number,
+	items: Array<{ price: number; productId: number; quantity: number }>,
+) {
+	for (const item of items) {
+		const productCost = await getAverageCostOfProduct(tx, item.productId, new Date());
+		await tx.insert(SalesTable).values({
+			orderId,
+			productCost,
+			productId: item.productId,
+			quantitySold: item.quantity,
+			sellingPrice: item.price,
+		});
+	}
+}
+
+async function applyOrderStatusStockSyncTx(
+	tx: TransactionType,
+	orderId: number,
+	prevOrderStatus: OrderStatusType,
+	newOrderStatus: OrderStatusType,
+): Promise<Array<StockTransition>> {
+	const latestPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(tx, orderId);
+	const plan = planOrderStockTransition({
+		newOrderStatus,
+		newPaymentStatus: latestPayment?.status ?? "pending",
+		prevOrderStatus,
+		prevPaymentStatus: latestPayment?.status,
+	});
+	if (plan.action !== "restore_all" && plan.action !== "deduct_all") {
+		return [];
+	}
+
+	const activeDetails = (await orderQueries.admin.getOrderDetailsByOrderIdTx(tx, orderId)).filter(
+		(detail) => detail.deletedAt === null,
+	);
+	const stockTransitions: Array<StockTransition> = [];
+
+	if (plan.action === "restore_all") {
+		for (const detail of activeDetails) {
+			const transition = await productQueries.admin.updateStockTx(
+				tx,
+				detail.productId,
+				detail.quantity,
+				"add",
+			);
+			if (transition) {
+				stockTransitions.push(transition);
+			}
+		}
+		await orderQueries.admin.softDeleteOrderSalesTx(tx, orderId);
+		return stockTransitions;
+	}
+
+	for (const detail of activeDetails) {
+		const transition = await applyStockTransition(tx, {
+			delta: -detail.quantity,
+			productId: detail.productId,
+			requireNonNegative: true,
+		});
+		if (!transition) {
+			throw new Error(`Insufficient stock to reactivate product ${detail.productId}`);
+		}
+		stockTransitions.push(transition);
+	}
+	await orderQueries.admin.softDeleteOrderSalesTx(tx, orderId);
+	await insertOrderSalesTx(
+		tx,
+		orderId,
+		activeDetails.map((detail) => ({
+			price: detail.price ?? detail.productPrice,
+			productId: detail.productId,
+			quantity: detail.quantity,
+		})),
+	);
+	return stockTransitions;
+}
+
+async function applyOrderUpdateStockAndSalesTx(
+	tx: TransactionType,
+	params: {
+		currentOrderDetails: Array<{ deletedAt: Date | null; productId: number; quantity: number }>;
+		orderId: number;
+		plan: OrderStockTransitionPlan;
+		products: Array<{ price: number; productId: number; quantity: number }>;
+	},
+): Promise<Array<StockTransition>> {
+	const stockTransitions: Array<StockTransition> = [];
+	const applyStockChange = async (productId: number, delta: number) => {
+		const transition = await applyStockTransition(tx, {
+			delta,
+			productId,
+			requireActive: delta < 0,
+			requireNonNegative: delta < 0,
+		});
+		if (!transition) {
+			throw new Error(`Unable to apply stock transition for product ${productId}`);
+		}
+		stockTransitions.push(transition);
+	};
+
+	if (params.plan.action === "none") {
+		return stockTransitions;
+	}
+
+	if (params.plan.action === "restore_all") {
+		for (const detail of params.currentOrderDetails.filter((d) => d.deletedAt === null)) {
+			await applyStockChange(detail.productId, detail.quantity);
+		}
+		await orderQueries.admin.softDeleteOrderSalesTx(tx, params.orderId);
+		return stockTransitions;
+	}
+
+	if (params.plan.action === "deduct_all") {
+		for (const product of params.products) {
+			await applyStockChange(product.productId, -product.quantity);
+		}
+		await orderQueries.admin.softDeleteOrderSalesTx(tx, params.orderId);
+		await insertOrderSalesTx(tx, params.orderId, params.products);
+		return stockTransitions;
+	}
+
+	for (const product of params.products) {
+		const existingDetail = params.currentOrderDetails.find(
+			(detail) => detail.deletedAt === null && detail.productId === product.productId,
+		);
+		const delta = existingDetail ? existingDetail.quantity - product.quantity : -product.quantity;
+		if (delta !== 0) {
+			await applyStockChange(product.productId, delta);
+		}
+	}
+	for (const detail of params.currentOrderDetails) {
+		if (
+			detail.deletedAt === null &&
+			!params.products.some((product) => product.productId === detail.productId)
+		) {
+			await applyStockChange(detail.productId, detail.quantity);
+		}
+	}
+	await orderQueries.admin.softDeleteOrderSalesTx(tx, params.orderId);
+	await insertOrderSalesTx(tx, params.orderId, params.products);
+	return stockTransitions;
+}
 
 // Factory: the order router is identical for every caller — only the procedure
 // wrapper (admin session auth vs bot token auth) differs. Resolver bodies stay
@@ -80,7 +231,7 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 					});
 					const orderId = order?.orderId;
 					await orderQueries.admin.createOrderDetailsTx(tx, orderId, orderDetails);
-					if (input.paymentStatus === "success") {
+					if (isOrderHoldingStock(input.status, input.paymentStatus)) {
 						for (const product of input.products) {
 							const productCost = await getAverageCostOfProduct(tx, product.productId, new Date());
 							await salesQueries.admin.addSaleTx(tx, {
@@ -158,15 +309,19 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 		deleteOrder: proc.input(v.object({ id: v.number() })).mutation(async ({ ctx, input }) => {
 			try {
 				const restockCandidates = await db().transaction(async (tx) => {
+					const existingOrder = await orderQueries.admin.getOrderForUpdateTx(tx, input.id);
+					if (!existingOrder || existingOrder.deletedAt !== null) {
+						return [];
+					}
 					const stockTransitions: Array<StockTransition> = [];
 					const orderDetails = await orderQueries.admin.getOrderDetailsByOrderIdTx(tx, input.id);
 					const latestPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(
 						tx,
 						input.id,
 					);
-					const stockWasDeducted = latestPayment?.status === "success";
+					const stockWasDeducted = isOrderHoldingStock(existingOrder.status, latestPayment?.status);
 					if (stockWasDeducted) {
-						for (const detail of orderDetails.filter((detail) => !detail.deletedAt)) {
+						for (const detail of orderDetails.filter((detail) => detail.deletedAt === null)) {
 							const transition = await productQueries.admin.updateStockTx(
 								tx,
 								detail.productId,
@@ -349,13 +504,36 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 				if (customerPhone !== undefined) {
 					headerPatch.customerPhone = Number(customerPhone);
 				}
-				await orderQueries.admin.patchOrderHeader(id, headerPatch);
+				if (headerPatch.status === undefined) {
+					await orderQueries.admin.patchOrderHeader(id, headerPatch);
+				} else {
+					const nextStatus = headerPatch.status;
+					const stockTransitions = await db().transaction(async (tx) => {
+						const existingOrder = await orderQueries.admin.getOrderForUpdateTx(tx, id);
+						if (!existingOrder || existingOrder.deletedAt !== null) {
+							throw new TRPCError({
+								code: "NOT_FOUND",
+								message: "Order not found",
+							});
+						}
+						await orderQueries.admin.patchOrderHeaderTx(tx, id, headerPatch);
+						return applyOrderStatusStockSyncTx(tx, id, existingOrder.status, nextStatus);
+					});
+					if (stockTransitions.length > 0) {
+						const changedProductIds = [...new Set(stockTransitions.map((item) => item.productId))];
+						await purgeCatalogCache(ctx, changedProductIds);
+						scheduleRestockDispatches(ctx, stockTransitions);
+					}
+				}
 				ctx.log.info("order.header_patched", {
 					fields: Object.keys(rest),
 					orderId: id,
 				});
 				return { message: "Order header patched successfully" };
 			} catch (error) {
+				if (error instanceof TRPCError) {
+					throw error;
+				}
 				ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
 					event: "admin.order_header_patch_failed",
 					orderId: input.id,
@@ -370,17 +548,27 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 		restoreOrder: proc.input(v.object({ id: v.number() })).mutation(async ({ ctx, input }) => {
 			try {
 				const restockCandidates = await db().transaction(async (tx) => {
+					const existingOrder = await orderQueries.admin.getOrderForUpdateTx(tx, input.id);
+					if (!existingOrder || existingOrder.deletedAt === null) {
+						return [];
+					}
 					const stockTransitions: Array<StockTransition> = [];
-					const details = await orderQueries.admin.getOrderDetailsByOrderIdTx(tx, input.id);
+					const deletedDetails = (
+						await orderQueries.admin.getOrderDetailsByOrderIdTx(tx, input.id)
+					).filter((d) => d.deletedAt !== null);
+					await orderQueries.admin.restoreOrderTx(tx, input.id, {
+						restoreSales: !isVoidOrderStatus(existingOrder.status),
+					});
 					const latestPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(
 						tx,
 						input.id,
 					);
-					const stockWasDeducted = latestPayment?.status === "success";
-					if (stockWasDeducted) {
-						for (const d of details.filter(
-							(d) => d.deletedAt !== null && d.deletedAt !== undefined,
-						)) {
+					const shouldDeductStock = isOrderHoldingStock(
+						existingOrder.status,
+						latestPayment?.status,
+					);
+					if (shouldDeductStock) {
+						for (const d of deletedDetails) {
 							const transition = await productQueries.admin.updateStockTx(
 								tx,
 								d.productId,
@@ -392,7 +580,6 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 							}
 						}
 					}
-					await orderQueries.admin.restoreOrderTx(tx, input.id);
 					return stockTransitions;
 				});
 				const changedProductIds = [...new Set(restockCandidates.map((item) => item.productId))];
@@ -548,19 +735,25 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 				// confirmPaymentAndApplyStock (deducts on transition to success).
 				// Pending orders never touch stock.
 				const updated = await db().transaction(async (tx) => {
-					const stockTransitions: Array<StockTransition> = [];
-					const applyRequiredStockTransition = async (productId: number, delta: number) => {
-						const transition = await applyStockTransition(tx, {
-							delta,
-							productId,
-							requireActive: true,
-							requireNonNegative: true,
+					const existingOrder = await orderQueries.admin.getOrderForUpdateTx(tx, input.id);
+					if (!existingOrder || existingOrder.deletedAt !== null) {
+						throw new TRPCError({
+							code: "NOT_FOUND",
+							message: "Order not found",
 						});
-						if (!transition) {
-							throw new Error(`Unable to apply stock transition for product ${productId}`);
-						}
-						stockTransitions.push(transition);
-					};
+					}
+					const currentOrderDetails = await orderQueries.admin.getOrderDetailsByOrderIdTx(
+						tx,
+						input.id,
+					);
+					const prevPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(tx, input.id);
+					const plan = planOrderStockTransition({
+						newOrderStatus: input.status,
+						newPaymentStatus: input.paymentStatus,
+						prevOrderStatus: existingOrder.status,
+						prevPaymentStatus: prevPayment?.status ?? "pending",
+					});
+
 					await orderQueries.admin.updateOrderTx(tx, input.id, {
 						address: input.address,
 						addressZoneId: input.addressZoneId ?? null,
@@ -570,10 +763,6 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 						status: input.status,
 						total: orderTotal,
 					});
-					const currentOrderDetails = await orderQueries.admin.getOrderDetailsByOrderIdTx(
-						tx,
-						input.id,
-					);
 					await orderQueries.admin.deleteOrderDetailsTx(tx, input.id);
 					await orderQueries.admin.createOrderDetailsTx(
 						tx,
@@ -584,78 +773,24 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 							quantity: product.quantity,
 						})),
 					);
-					const prevPayment = await paymentQueries.admin.getLatestPaymentByOrderIdTx(tx, input.id);
-					const prevPaymentStatus = prevPayment?.status ?? "pending";
-					const { transitionedToSuccess } = planPaymentTransition(
-						prevPaymentStatus,
-						input.paymentStatus,
-					);
-					const wasSuccess = prevPaymentStatus === "success";
-					for (const product of input.products) {
-						const existingDetail = currentOrderDetails.find(
-							(detail) => detail.productId === product.productId,
-						);
-						if (transitionedToSuccess) {
-							const productCost = await getAverageCostOfProduct(tx, product.productId, new Date());
-							await tx.insert(SalesTable).values({
-								orderId: input.id,
-								productCost,
-								productId: product.productId,
-								quantitySold: product.quantity,
-								sellingPrice: product.price,
-							});
-							await applyRequiredStockTransition(product.productId, -product.quantity);
-						} else if (wasSuccess) {
-							if (existingDetail) {
-								const quantityDiff = product.quantity - existingDetail.quantity;
-								if (quantityDiff !== 0) {
-									await applyRequiredStockTransition(product.productId, -quantityDiff);
-								}
-							} else {
-								await applyRequiredStockTransition(product.productId, -product.quantity);
-							}
-						}
-						// else: pending/other — no stock changes (deducted on transition)
-					}
-					if (wasSuccess && !transitionedToSuccess) {
-						const removedProducts = currentOrderDetails.filter(
-							(detail) => !input.products.some((p) => p.productId === detail.productId),
-						);
-						for (const detail of removedProducts) {
-							await applyRequiredStockTransition(detail.productId, detail.quantity);
-						}
-						// Sync SalesTable to the edited order details so dashboard
-						// revenue/profit analytics match reality. Previously paid-
-						// order edits adjusted stock but left SalesTable stale
-						// (wrong quantitySold/sellingPrice, missing rows for added
-						// lines, phantom rows for removed lines). Soft-delete all
-						// existing sales for this order and re-insert from the
-						// current product list — same delete+recreate pattern used
-						// for order details above.
-						await tx
-							.update(SalesTable)
-							.set({ deletedAt: new Date() })
-							.where(eq(SalesTable.orderId, input.id));
-						for (const product of input.products) {
-							const productCost = await getAverageCostOfProduct(tx, product.productId, new Date());
-							await tx.insert(SalesTable).values({
-								orderId: input.id,
-								productCost,
-								productId: product.productId,
-								quantitySold: product.quantity,
-								sellingPrice: product.price,
-							});
-						}
-					}
+					const stockTransitions = await applyOrderUpdateStockAndSalesTx(tx, {
+						currentOrderDetails,
+						orderId: input.id,
+						plan,
+						products: input.products,
+					});
 					await paymentQueries.admin.updatePaymentStatusTx(tx, input.id, input.paymentStatus);
 					ctx.log.info("order.updated", {
 						order_status: input.status,
 						orderId: input.id,
-						payment_transitioned: transitionedToSuccess,
+						payment_transitioned: plan.transitionedToSuccess,
 						total: orderTotal,
 					});
 					return {
-						paidPaymentNumber: transitionedToSuccess ? prevPayment?.paymentNumber : undefined,
+						paidPaymentNumber:
+							plan.transitionedToSuccess && plan.willHoldStock
+								? prevPayment?.paymentNumber
+								: undefined,
 						stockTransitions,
 					};
 				});
@@ -668,6 +803,9 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 				scheduleRestockDispatches(ctx, restockCandidates);
 				return { message: "Order updated successfully" };
 			} catch (error) {
+				if (error instanceof TRPCError) {
+					throw error;
+				}
 				ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
 					event: "admin.order_update_failed",
 					orderId: input.id,
@@ -688,16 +826,27 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 			)
 			.mutation(async ({ ctx, input }) => {
 				try {
-					const updated = await orderQueries.admin.updateOrderStatus(
-						input.id,
-						input.status,
-						input.status === "shipped" ? { fromStatus: "pending" } : undefined,
-					);
-					if (!updated && input.status === "shipped") {
-						throw new TRPCError({
-							code: "BAD_REQUEST",
-							message: "Зөвхөн хүлээгдэж буй захиалгыг илгээсэн болгох боломжтой",
-						});
+					const stockTransitions = await db().transaction(async (tx) => {
+						const existingOrder = await orderQueries.admin.getOrderForUpdateTx(tx, input.id);
+						if (!existingOrder || existingOrder.deletedAt !== null) {
+							throw new TRPCError({
+								code: "NOT_FOUND",
+								message: "Захиалга олдсонгүй",
+							});
+						}
+						if (input.status === "shipped" && existingOrder.status !== "pending") {
+							throw new TRPCError({
+								code: "BAD_REQUEST",
+								message: "Зөвхөн хүлээгдэж буй захиалгыг илгээсэн болгох боломжтой",
+							});
+						}
+						await orderQueries.admin.updateOrderStatusTx(tx, input.id, input.status);
+						return applyOrderStatusStockSyncTx(tx, input.id, existingOrder.status, input.status);
+					});
+					if (stockTransitions.length > 0) {
+						const changedProductIds = [...new Set(stockTransitions.map((item) => item.productId))];
+						await purgeCatalogCache(ctx, changedProductIds);
+						scheduleRestockDispatches(ctx, stockTransitions);
 					}
 					ctx.log.info("order.status_changed", {
 						order_status: input.status,

@@ -70,7 +70,7 @@ export async function getAverageCostOfProduct(tx: DbOrTx, productId: number, cre
 		{ totalCost: 0, totalQuantity: 0 },
 	);
 
-	return totals.totalQuantity > 0 ? totals.totalCost / totals.totalQuantity : 0;
+	return totals.totalQuantity > 0 ? Math.round(totals.totalCost / totals.totalQuantity) : 0;
 }
 
 export const paymentQueries = {
