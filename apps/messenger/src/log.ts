@@ -89,7 +89,7 @@ export type LogEvent =
 			error?: { message: string; name: string };
 			event: "bridge_draft";
 			order_number?: string;
-			outcome: "auto_imported" | "error" | "total_mismatch";
+			outcome: "already_paid" | "auto_imported" | "error" | "total_mismatch";
 			quoted_total: number | null;
 	  }
 	| {
