@@ -642,15 +642,11 @@ export const orderQueries = {
 				.where(and(eq(OrdersTable.id, id), isNull(OrdersTable.deletedAt)));
 		},
 
-		async restoreOrderTx(tx: TransactionType, id: number, options?: { restoreSales?: boolean }) {
+		async restoreOrderTx(tx: TransactionType, id: number) {
 			await tx
 				.update(OrderDetailsTable)
 				.set({ deletedAt: null })
 				.where(eq(OrderDetailsTable.orderId, id));
-
-			if (options?.restoreSales !== false) {
-				await tx.update(SalesTable).set({ deletedAt: null }).where(eq(SalesTable.orderId, id));
-			}
 
 			await tx.update(PaymentsTable).set({ deletedAt: null }).where(eq(PaymentsTable.orderId, id));
 
