@@ -1,7 +1,8 @@
 import { createOpenAI } from "@ai-sdk/openai";
-import { Agent } from "agents";
+import { Agent, getAgentByName } from "agents";
 import * as v from "valibot";
 import { normalizePhone, PHONE_RE } from "../cart";
+import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { PACKER_CONVERSATION_ID } from "../ops";
@@ -53,6 +54,7 @@ const TWELVE_HOURS_MS = 12 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
 const SEVENTY_TWO_HOURS_MS = 72 * 60 * 60_000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
 
 export type CapturedDraftItem = {
 	label: string;
@@ -684,13 +686,137 @@ export class OrderBridge extends Agent<Env> {
 		);
 	}
 
-	// The model reads only the last 3 days, and nothing from before the chat's
-	// latest import or dismissal, so items from older orders in long chats don't
-	// get merged into a new draft.
+	// When Mom confirms payment in chat (receipt + "Za bayarlalaa", etc.),
+	// extractOrders marks paymentSent = true. Reconcile that against the
+	// customer's single open unpaid transfer order in Postgres silently so DB
+	// stock and sales stay accurate without sending a duplicate bot reply.
+	private async reconcilePaidOrders(
+		conversationId: string,
+		orders: Array<ExtractedOrder>,
+	): Promise<void> {
+		const client = botClient(this.env);
+		if (client === undefined) {
+			return;
+		}
+		const now = Date.now();
+		for (const order of orders) {
+			if (order.paymentSent && !order.cancelled && order.phone !== null) {
+				await this.reconcilePaidOrder(client, conversationId, order, now);
+			}
+		}
+	}
+
+	private async reconcilePaidOrder(
+		client: NonNullable<ReturnType<typeof botClient>>,
+		conversationId: string,
+		order: ExtractedOrder,
+		now: number,
+	): Promise<void> {
+		const phone = normalizePhone(order.phone ?? "");
+		if (!PHONE_RE.test(phone)) {
+			return;
+		}
+		const match = await this.findSingleUnpaidTransfer(client, phone, now, conversationId);
+		if (match === undefined) {
+			return;
+		}
+		const observedAmount = order.paidAmount ?? order.quotedTotal;
+		if (!amountMatchesOrder(observedAmount, match.total)) {
+			log({
+				conversation: conversationId,
+				event: "bridge_paid",
+				order_number: match.orderNumber,
+				outcome: "amount_mismatch",
+				payment_number: match.paymentNumber,
+				total: match.total,
+			});
+			return;
+		}
+		try {
+			await client.payment.confirmTransferPayment.mutate(
+				{ paymentNumber: match.paymentNumber },
+				{ signal: withTimeout() },
+			);
+			await this.syncPaidThreadSilently(match.orderNumber, phone);
+			log({
+				conversation: conversationId,
+				event: "bridge_paid",
+				order_number: match.orderNumber,
+				outcome: "confirmed",
+				payment_number: match.paymentNumber,
+				total: match.total,
+			});
+		} catch (error) {
+			logError({
+				conversation: conversationId,
+				error: errorFields(error),
+				event: "bridge_paid",
+				order_number: match.orderNumber,
+				outcome: "error",
+				payment_number: match.paymentNumber,
+				total: match.total,
+			});
+		}
+	}
+
+	private async findSingleUnpaidTransfer(
+		client: NonNullable<ReturnType<typeof botClient>>,
+		phone: string,
+		now: number,
+		conversationId: string,
+	): Promise<{ orderNumber: string; paymentNumber: string; total: number } | undefined> {
+		const res = await client.order.getPaginatedOrders
+			.query(
+				{
+					createdAfter: new Date(now - SEVEN_DAYS_MS),
+					includeAllStatuses: true,
+					page: 1,
+					pageSize: 10,
+					searchTerm: phone,
+				},
+				{ signal: withTimeout() },
+			)
+			.catch(() => undefined);
+		const unpaid = (res?.orders ?? []).filter(
+			(o) =>
+				String(o.customerPhone) === phone &&
+				o.status !== "cancelled" &&
+				o.status !== "refunded" &&
+				o.paymentProvider === "transfer" &&
+				o.paymentStatus !== "success" &&
+				o.paymentNumber !== null,
+		);
+		if (unpaid.length === 0) {
+			return undefined;
+		}
+		const first = unpaid[0];
+		if (unpaid.length > 1 || first === undefined || first.paymentNumber === null) {
+			log({ conversation: conversationId, event: "bridge_paid", outcome: "ambiguous" });
+			return undefined;
+		}
+		return {
+			orderNumber: first.orderNumber,
+			paymentNumber: first.paymentNumber,
+			total: first.total,
+		};
+	}
+
+	private async syncPaidThreadSilently(orderNumber: string, phone: string): Promise<void> {
+		const ingress = await getAgentByName(this.env.Ingress, "default");
+		const threadId = await ingress.resolveOrderThread(orderNumber, phone);
+		if (threadId !== undefined) {
+			const conv = await getAgentByName(this.env.Conversation, threadId);
+			await conv.notifyOrderPaid({ orderNumber, silent: true }).catch(() => {});
+		}
+	}
+
+	// The model reads only the last 3 days, and nothing from before a dismissed
+	// draft, so dismissed orders aren't re-created while imported orders remain
+	// visible within the 72h window for evening payment reconciliation.
 	private extractSince(conversationId: string): number {
 		const [row] = this.sql<{ at: number | null }>`
 			SELECT MAX(decided_at) AS at FROM captured_drafts
-			WHERE conversation_id = ${conversationId} AND status IN ('imported', 'dismissed')`;
+			WHERE conversation_id = ${conversationId} AND status = 'dismissed'`;
 		return Math.max(Date.now() - SEVENTY_TWO_HOURS_MS, row?.at ?? 0);
 	}
 
@@ -758,6 +884,7 @@ export class OrderBridge extends Agent<Env> {
 					messages,
 					orders,
 				);
+				await this.reconcilePaidOrders(input.conversationId, orders);
 			}
 			log({
 				conversation: input.conversationId,

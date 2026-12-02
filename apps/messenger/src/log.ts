@@ -93,6 +93,15 @@ export type LogEvent =
 			quoted_total: number | null;
 	  }
 	| {
+			conversation: string;
+			error?: { message: string; name: string };
+			event: "bridge_paid";
+			order_number?: string;
+			outcome: "ambiguous" | "amount_mismatch" | "confirmed" | "error";
+			payment_number?: string;
+			total?: number;
+	  }
+	| {
 			error?: { message: string; name: string };
 			event: "packer_dispatch";
 			order_number: string;
@@ -138,6 +147,7 @@ export type LogEvent =
 				| "ops_nudged"
 				| "paid_send_failed"
 				| "paid_sent"
+				| "receipt_confirmed"
 				| "reminder_sent"
 				| "wait"
 				| "window_end";
