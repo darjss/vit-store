@@ -12,7 +12,6 @@ function imageIdFromUrl(url: string): string | null {
 	return url.match(AMAZON_IMAGE_ID)?.[1] ?? null;
 }
 
-// biome-ignore lint/complexity/noExcessiveCognitiveComplexity: bracket matching must track strings, escapes, and nesting together.
 function extractJsonArrayAt(source: string, start: number): string | null {
 	let depth = 0;
 	let inString = false;

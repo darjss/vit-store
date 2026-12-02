@@ -6,7 +6,7 @@
 		"astro": "astro",
 		"build": "astro build",
 		"deploy": "alchemy deploy --app storev2 --stage prod --env-file ../../.env.prod",
-		"check-types": "astro sync && npm exec --yes --package=@astrojs/check@0.9.10 --package=typescript@6 -- astro-check --root .",
+		"check-types": "astro sync && npm exec --yes --package=@astrojs/check@0.9.12 --package=typescript@6 -- astro-check --root .",
 		"cf-typegen": "wrangler types --env-interface CloudflareBindings",
 		"destroy": "alchemy destroy",
 		"dev": "NODE_TLS_REJECT_UNAUTHORIZED=0 alchemy dev --app storev2 --stage dev",

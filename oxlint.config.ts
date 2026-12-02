@@ -46,7 +46,9 @@ export default defineConfig({
 		"**/components/ui/**",
 		"apps/storev2/src/components/starwind/**",
 		"tools/oxlint/anti-slop/**",
+		"**/.scratch/**",
 		"**/.agents/**",
+		"**/.claude/**",
 		"**/.cursor/**",
 		"packages/api/src/db/schema.d.ts",
 	],
@@ -69,7 +71,7 @@ export default defineConfig({
 		},
 		{
 			env: { node: true },
-			files: ["apps/server/**", "apps/messenger/**", "packages/**"],
+			files: ["apps/server/**", "apps/messenger/**", "packages/**", "tools/**"],
 			rules: {
 				"@nkzw/no-instanceof": "off",
 				"eslint/no-console": "off",
@@ -93,8 +95,40 @@ export default defineConfig({
 		},
 		{
 			env: { browser: true },
-			files: ["apps/admin/**"],
-			rules: { "eslint/no-console": "warn" },
+			files: ["apps/admin/src/**"],
+			rules: {
+				"eslint/no-console": "warn",
+				"no-restricted-imports": [
+					"error",
+					{
+						patterns: [
+							{
+								group: ["drizzle-orm", "drizzle-orm/*", "alchemy", "alchemy/*", "cloudflare:*"],
+								message:
+									"Browser code in apps/admin must not import database, Alchemy, or Worker bindings.",
+							},
+						],
+					},
+				],
+			},
+		},
+		{
+			env: { browser: true },
+			files: ["apps/storev2/src/components/**/*.tsx"],
+			rules: {
+				"no-restricted-imports": [
+					"error",
+					{
+						patterns: [
+							{
+								group: ["drizzle-orm", "drizzle-orm/*", "alchemy", "alchemy/*", "cloudflare:*"],
+								message:
+									"Client island components in apps/storev2 must not import database, Alchemy, or Worker bindings.",
+							},
+						],
+					},
+				],
+			},
 		},
 	],
 	rules: {
