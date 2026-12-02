@@ -67,7 +67,7 @@ export const skillsIndex = (): string =>
 export const loadSkillTool = () =>
 	tool({
 		description:
-			"Load a specialized admin skill by name and follow its steps. Names: add-product, stock-paste, lookup-orders, named-zone-ship, invoice-purchase, store-analytics, messenger-order.",
+			"Load a specialized admin skill by name from Available skills and follow its steps.",
 		execute: async ({ name }) => {
 			const skill = skills.get(name.trim());
 			if (skill === undefined) {
