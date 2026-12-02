@@ -6,7 +6,7 @@ import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { PACKER_CONVERSATION_ID } from "../ops";
 import { botClient, withTimeout } from "../store";
-import { createDraftOrder, draftCatalogTotal } from "./drafts";
+import { createDraftOrder, draftCatalogTotal, draftMatchesQuote } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -48,6 +48,7 @@ const messageListSchema = v.looseObject({
 });
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
+const CLAIM_STALE_MS = 2 * 60_000;
 const TWELVE_HOURS_MS = 12 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
@@ -69,6 +70,7 @@ export type CapturedDraft = {
 	draftKey: string;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
+	paymentSent: boolean;
 	phone: string;
 	quotedTotal: number | null;
 	status: string;
@@ -92,6 +94,7 @@ type CapturedDraftRow = {
 	draft_key: string;
 	items_json: string;
 	order_number: string | null;
+	payment_sent: number | null;
 	phone: string;
 	quoted_total: number | null;
 	status: string;
@@ -108,6 +111,7 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 		draftKey: r.draft_key,
 		items: parsed.success ? parsed.output : [],
 		orderNumber: r.order_number,
+		paymentSent: r.payment_sent === 1,
 		phone: r.phone,
 		quotedTotal: r.quoted_total,
 		status: r.status,
@@ -142,7 +146,14 @@ const draftFromOrder = (
 	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
 		return null;
 	}
-	return { address, deliveryFee: order.deliveryFee, items, phone, quotedTotal: order.quotedTotal };
+	return {
+		address,
+		deliveryFee: order.deliveryFee,
+		items,
+		paymentSent: order.paymentSent,
+		phone,
+		quotedTotal: order.quotedTotal,
+	};
 };
 
 const detectMediaType = (buf: Uint8Array): string => {
@@ -257,7 +268,9 @@ export class OrderBridge extends Agent<Env> {
 				order_number TEXT,
 				created_at INTEGER NOT NULL,
 				delivery_fee INTEGER,
-				decided_at INTEGER
+				decided_at INTEGER,
+				claimed_at INTEGER,
+				payment_sent INTEGER NOT NULL DEFAULT 0
 			)`;
 		// Columns added after captured_drafts first shipped.
 		const columns = new Set(
@@ -268,6 +281,12 @@ export class OrderBridge extends Agent<Env> {
 		}
 		if (!columns.has("decided_at")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN decided_at INTEGER`;
+		}
+		if (!columns.has("claimed_at")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN claimed_at INTEGER`;
+		}
+		if (!columns.has("payment_sent")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN payment_sent INTEGER NOT NULL DEFAULT 0`;
 		}
 	}
 
@@ -353,7 +372,9 @@ export class OrderBridge extends Agent<Env> {
 	}
 
 	listCapturedDrafts(): Array<CapturedDraft> {
-		const cutoff = Date.now() - FORTY_EIGHT_HOURS_MS;
+		const now = Date.now();
+		this.releaseStaleClaims(now);
+		const cutoff = now - FORTY_EIGHT_HOURS_MS;
 		return this.sql<CapturedDraftRow>`
 			SELECT * FROM captured_drafts
 			WHERE status = 'pending' AND created_at >= ${cutoff}
@@ -367,13 +388,18 @@ export class OrderBridge extends Agent<Env> {
 	}
 
 	// Takes a pending draft for import. The DO runs this without awaiting, so two
-	// taps can't both get it.
+	// taps can't both get it. Stale claims from a crashed worker expire after CLAIM_STALE_MS.
 	claimCapturedDraft(draftKey: string): CapturedDraft | undefined {
+		const now = Date.now();
+		this.releaseStaleClaims(now);
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
 			return undefined;
 		}
-		void this.sql`UPDATE captured_drafts SET status = 'importing' WHERE draft_key = ${draftKey}`;
+		void this.sql`
+			UPDATE captured_drafts
+			SET status = 'importing', claimed_at = ${now}
+			WHERE draft_key = ${draftKey}`;
 		return draft;
 	}
 
@@ -387,8 +413,17 @@ export class OrderBridge extends Agent<Env> {
 			UPDATE captured_drafts
 			SET status = ${status},
 				order_number = COALESCE(${orderNumber ?? null}, order_number),
-				decided_at = ${decidedAt}
+				decided_at = ${decidedAt},
+				claimed_at = NULL
 			WHERE draft_key = ${draftKey}`;
+	}
+
+	private releaseStaleClaims(now: number): void {
+		const staleBefore = now - CLAIM_STALE_MS;
+		void this.sql`
+			UPDATE captured_drafts
+			SET status = 'pending', claimed_at = NULL
+			WHERE status = 'importing' AND (claimed_at IS NULL OR claimed_at < ${staleBefore})`;
 	}
 
 	adminStatus() {
@@ -547,6 +582,7 @@ export class OrderBridge extends Agent<Env> {
 	): Promise<void> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
+		this.releaseStaleClaims(now);
 		const keep = new Set<string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now);
@@ -555,20 +591,22 @@ export class OrderBridge extends Agent<Env> {
 			}
 			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal}`;
 			const itemsJson = JSON.stringify(draft.items);
+			const paymentSentInt = draft.paymentSent ? 1 : 0;
 			keep.add(draftKey);
 			void this.sql`
 				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, delivery_fee, status, created_at
+					quoted_total, delivery_fee, payment_sent, status, created_at
 				) VALUES (
 					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
-					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, 'pending', ${now}
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, 'pending', ${now}
 				)
 				ON CONFLICT (draft_key) DO UPDATE SET
 					customer_name = ${customerName},
 					address = ${draft.address},
 					items_json = ${itemsJson},
 					delivery_fee = ${draft.deliveryFee},
+					payment_sent = ${paymentSentInt},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
 			await this.autoImport(draftKey);
@@ -584,11 +622,10 @@ export class OrderBridge extends Agent<Env> {
 		}
 	}
 
-	// Puts the draft in the DB with nobody tapping anything, but only when the
-	// catalog total equals the total Mom typed. A wrong item, a wrong quantity or
-	// an old order mixed in almost never lands on her exact number. Other drafts
-	// stay pending in /courier. A failed import stays pending and retries when
-	// the chat changes.
+	// Puts the draft in the DB with nobody tapping anything, when the catalog
+	// subtotal plus an accepted delivery fee (5k or 7k) equals Mom's exact quote
+	// and the order hasn't already been paid in chat. Already-paid chats stay in
+	// /courier so we never create a fake unpaid order on /courier?tab=payments.
 	private async autoImport(draftKey: string): Promise<void> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
@@ -601,8 +638,15 @@ export class OrderBridge extends Agent<Env> {
 			event: "bridge_draft" as const,
 			quoted_total: draft.quotedTotal,
 		};
-		if (draft.quotedTotal !== catalogTotal || this.claimCapturedDraft(draftKey) === undefined) {
+		if (draft.paymentSent) {
+			log({ ...fields, outcome: "already_paid" });
+			return;
+		}
+		if (!draftMatchesQuote(draft)) {
 			log({ ...fields, outcome: "total_mismatch" });
+			return;
+		}
+		if (this.claimCapturedDraft(draftKey) === undefined) {
 			return;
 		}
 		try {

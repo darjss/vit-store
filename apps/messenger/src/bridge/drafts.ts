@@ -1,15 +1,38 @@
 import { getAgentByName } from "agents";
 import { deliveryFee } from "@vit/shared/constants";
 import { isCountrysideAddress } from "../cart";
+import { mnt } from "../copy";
 import type { Env } from "../env";
 import { log } from "../log";
 import { ubClock } from "../ops";
 import { storeClient, withTimeout } from "../store";
 import type { CapturedDraft } from "./shadow";
 
+// Hand-answered orders still frequently use Mom's legacy 5,000₮ delivery fee
+// alongside the current 7,000₮ storefront fee.
+const ACCEPTED_DELIVERY_FEES = [5000, deliveryFee] as const;
+
+export const draftSubtotal = (draft: Pick<CapturedDraft, "items">) =>
+	draft.items.reduce((sum, i) => sum + i.price * i.qty, 0);
+
 // What addOrder will charge: catalog prices plus the flat delivery fee.
 export const draftCatalogTotal = (draft: Pick<CapturedDraft, "items">) =>
-	draft.items.reduce((sum, i) => sum + i.price * i.qty, 0) + deliveryFee;
+	draftSubtotal(draft) + deliveryFee;
+
+export const draftMatchesQuote = (draft: Pick<CapturedDraft, "items" | "quotedTotal">) =>
+	draft.quotedTotal !== null &&
+	ACCEPTED_DELIVERY_FEES.some((fee) => draftSubtotal(draft) + fee === draft.quotedTotal);
+
+const draftOrderNotes = (draft: CapturedDraft, catalogTotal: number): string | undefined => {
+	const parts: Array<string> = [];
+	if (draft.quotedTotal !== null && draft.quotedTotal !== catalogTotal) {
+		parts.push(`Чатад хэлсэн дүн: ${mnt(draft.quotedTotal)}`);
+	}
+	if (draft.paymentSent) {
+		parts.push("Чатад төлбөр илгээсэн");
+	}
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+};
 
 // Creates the DB order for a hand-closed draft. Mom already forwards these to
 // Packer herself, so the order is recorded as dispatched with seq 0 and the
@@ -20,9 +43,12 @@ export const createDraftOrder = async (
 	source: "auto" | "courier",
 ) => {
 	const countryside = isCountrysideAddress(draft.address);
+	const catalogTotal = draftCatalogTotal(draft);
+	const notes = draftOrderNotes(draft, catalogTotal);
 	const { orderNumber } = await storeClient(env).order.addOrder.mutate(
 		{
 			address: draft.address,
+			notes,
 			payAfterDelivery: !countryside,
 			paymentProvider: "transfer",
 			phoneNumber: draft.phone,
@@ -34,7 +60,7 @@ export const createDraftOrder = async (
 	await ingress.aliasDispatchedOrder({
 		orderNumber,
 		seq: 0,
-		total: draftCatalogTotal(draft),
+		total: catalogTotal,
 		ubDate: ubClock().date,
 	});
 	const resolved = await ingress.resolveThread(draft.conversationId);
