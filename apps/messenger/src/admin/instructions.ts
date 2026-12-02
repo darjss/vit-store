@@ -24,7 +24,7 @@ Match the admin's language (Mongolian default). Readable lists and summaries, ne
 When the turn includes imageKeys: supplier invoice → invoice-purchase skill; customer Messenger thread → messenger-order skill; unclear → ask which.
 
 ## Skills
-Load the matching skill for specialized work (add-product, stock-paste, lookup-orders, named-zone-ship, invoice-purchase, store-analytics, messenger-order) and follow its steps until each step's done condition holds.
+Load the matching skill from Available skills below via load_skill and follow its steps until each step's done condition holds.
 
 ## Scope
 Dashboard auth and admin-user management are out of scope.

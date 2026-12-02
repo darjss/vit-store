@@ -1,28 +1,16 @@
 # Issue tracker: GitHub
 
-Issues and PRDs for this repo live as GitHub issues in `darjss/vit-store`. Use the `gh` CLI for all operations.
+Issues and PRDs for `darjss/vit-store` live in GitHub Issues.
 
-## Conventions
+## Tools
 
-- **Create an issue**: `gh issue create --title "..." --body "..."`. Use a heredoc for multi-line bodies.
-- **Read an issue**: `gh issue view <number> --comments`, filtering comments by `jq` and also fetching labels.
-- **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
-- **Comment on an issue**: `gh issue comment <number> --body "..."`
-- **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
-- **Close**: `gh issue close <number> --comment "..."`
+- Prefer T3 Code's issue tools (`list_issues`, `read_issue`, `create_issue`, `comment_on_issue`, `set_issue_state`, `link_issue`) when available.
+- Fallback when outside T3 Code: `gh issue create|view|list|comment|edit|close` (infers repo from `git remote -v`).
 
-Infer the repo from `git remote -v` — `gh` does this automatically when run inside a clone.
+## Triage labels
+
+Canonical five-label vocabulary (1:1 in this tracker): `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`.
 
 ## Pull requests as a triage surface
 
-**PRs as a request surface: no.**
-
-External PRs are not treated as incoming requests by `/triage`. Collaborators' in-flight PRs are left alone.
-
-## When a skill says "publish to the issue tracker"
-
-Create a GitHub issue.
-
-## When a skill says "fetch the relevant ticket"
-
-Run `gh issue view <number> --comments`.
+**PRs as a request surface: no.** External PRs are not incoming requests; collaborators' in-flight PRs are left alone.
