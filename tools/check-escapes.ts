@@ -65,7 +65,7 @@ function scanFile(file: string): Array<string> {
 			continue;
 		}
 		const isLegacyComplexity =
-			/^\s*\/\/\s*oxlint-disable-next-line\s+complexity\b/.test(line) &&
+			/^\s*\/\/\s*oxlint-disable-next-line\s+complexity(?:\s+--\s+\S.*)?\s*$/.test(line) &&
 			usedLegacy < allowedComplexity;
 		if (isLegacyComplexity) {
 			usedLegacy += 1;

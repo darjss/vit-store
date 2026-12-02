@@ -36,10 +36,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - id: detect
         shell: bash
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             target="${{ inputs.target }}"
             echo "server=$([ "$target" = "all" ] || [ "$target" = "server" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
@@ -49,24 +50,35 @@ jobs:
             exit 0
           fi
 
-          changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "")
+          before="${{ github.event.before }}"
+          after="${{ github.sha }}"
+          if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "server=true" >> "$GITHUB_OUTPUT"
+            echo "admin=true" >> "$GITHUB_OUTPUT"
+            echo "storev2=true" >> "$GITHUB_OUTPUT"
+            echo "messenger=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          changed=$(git diff --name-only "$before" "$after")
           has() { echo "$changed" | grep -qE "$1"; }
 
           server=false
           admin=false
           storev2=false
           messenger=false
+          shared='^(package\.json|bun\.lock|tsconfig\.base\.json|tsconfig\.json|patches/)'
 
-          if has '^(apps/server/|packages/api/|packages/shared/|env\.ts|bun\.lock)'; then
+          if has '^(apps/server/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
             server=true
           fi
-          if has '^(apps/admin/|packages/api/|packages/shared/|env\.ts|bun\.lock)'; then
+          if has '^(apps/admin/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
             admin=true
           fi
-          if has '^(apps/storev2/|packages/api/|packages/shared/|env\.ts|bun\.lock)'; then
+          if has '^(apps/storev2/|packages/api/|packages/shared/|env\.ts)' || has "$shared"; then
             storev2=true
           fi
-          if has '^(apps/messenger/|packages/shared/|bun\.lock)'; then
+          if has '^(apps/messenger/|packages/shared/)' || has "$shared"; then
             messenger=true
           fi
 
