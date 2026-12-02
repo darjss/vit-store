@@ -23,8 +23,11 @@ jobs:
           key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
           restore-keys: bun-${{ runner.os }}-
       - run: bun install --frozen-lockfile
-      # vp check = oxfmt + oxlint (anti-slop, nkzw, type-aware rules)
+      # vp check = oxfmt + oxlint (anti-slop, nkzw) + escape & doc-rot guards
       - run: bun run check
+      - name: Guard prod deploy/destroy scripts
+        run: |
+          jq -e '[.scripts | to_entries[] | select(.value | contains("--stage prod") and contains("--yes"))] == []' apps/server/package.json apps/admin/package.json apps/storev2/package.json
 
   vite-8-smoke:
     runs-on: ubuntu-latest
