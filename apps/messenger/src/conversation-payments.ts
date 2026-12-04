@@ -497,14 +497,20 @@ const handleAlreadyPaidClaim = async (
 	alertLines: Array<string>,
 	receipt?: { amount?: number; url?: string; verified?: boolean },
 ): Promise<boolean> => {
-	if (receipt !== undefined && !io.store.outboxHas(`${key}:claim_alert`)) {
-		await sendExternalPaymentAlert(io, `${key}:claim_alert`, "receipt_auto_confirmed", alertLines);
-	}
 	const sameTurnReceipt =
 		receipt?.url !== undefined && row.receiptUrl !== undefined && row.receiptUrl === receipt.url;
 	await io.sendPart(`${key}:claim`, {
 		message: sameTurnReceipt ? RECEIPT_ACK : ALREADY_PAID,
 	});
+	if (receipt !== undefined && !io.store.outboxHas(`${key}:claim_alert`)) {
+		await sendExternalPaymentAlert(
+			io,
+			`${key}:claim_alert`,
+			"receipt_auto_confirmed",
+			alertLines,
+			true,
+		);
+	}
 	io.tapLog("transfer_done", "already_paid", row.paymentNumber);
 	return false;
 };
@@ -561,13 +567,14 @@ export const claimTransfer = async (
 		total: row.total,
 	});
 	await persistClaimOutcome(io, row, confirmed, receipt);
+	await io.sendPart(`${key}:claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
 	await sendExternalPaymentAlert(
 		io,
 		`${key}:claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "transfer_claim",
 		alertLines,
+		true,
 	);
-	await io.sendPart(`${key}:claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
 	const action = confirmed ? "receipt_confirmed" : "claimed";
 	io.tapLog("transfer_done", action, paymentNumber);
 	log({
@@ -827,6 +834,7 @@ const sendExternalPaymentAlert = async (
 	alertKey: string,
 	reason: string,
 	extraLines: Array<string>,
+	required = false,
 ): Promise<void> => {
 	if (io.store.outboxHas(alertKey)) {
 		return;
@@ -841,6 +849,10 @@ const sendExternalPaymentAlert = async (
 	}).catch(() => undefined);
 	if (res?.ok) {
 		io.store.markOutbox(alertKey);
+		return;
+	}
+	if (required) {
+		throw new Error(`Telegram payment alert failed (${reason})`);
 	}
 };
 
@@ -858,18 +870,23 @@ const handleExternalClaim = async (
 		total?: number;
 	},
 ): Promise<string> => {
-	const confirmed = await tryAutoConfirmReceipt(io, opts);
+	const confirmedKey = `${turnId}:ext_confirmed`;
+	const confirmed = io.store.outboxHas(confirmedKey) || (await tryAutoConfirmReceipt(io, opts));
+	if (confirmed) {
+		io.store.markOutbox(confirmedKey);
+	}
 	const phone = opts.phone ?? io.store.checkout().phone;
+	await io.sendPart(`${turnId}:ext_claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
+	if (opts.replyText) {
+		await io.sendPart(`${turnId}:claim_reply`, { message: opts.replyText });
+	}
 	await sendExternalPaymentAlert(
 		io,
 		`${turnId}:ext_claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "external_transfer_claim",
 		buildClaimAlertLines({ ...opts, phone }),
+		true,
 	);
-	await io.sendPart(`${turnId}:ext_claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
-	if (opts.replyText) {
-		await io.sendPart(`${turnId}:claim_reply`, { message: opts.replyText });
-	}
 	if (confirmed && opts.paymentNumber !== undefined) {
 		log({
 			action: "receipt_confirmed",
