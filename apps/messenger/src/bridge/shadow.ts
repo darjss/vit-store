@@ -765,11 +765,13 @@ export class OrderBridge extends Agent<Env> {
 		orders: Array<ExtractedOrder>,
 	): Promise<void> {
 		const now = Date.now();
+		const keepKeys = new Set<string>();
 		for (const order of orders) {
 			const candidate = this.extractPaymentEvidence(conversationId, messages, order);
 			if (candidate === undefined || this.isEvidenceReconciled(candidate.evidenceKey)) {
 				continue;
 			}
+			keepKeys.add(candidate.evidenceKey);
 			void this.sql`
 				INSERT INTO pending_payment_reconciles (
 					evidence_key, conversation_id, phone, observed_amount,
@@ -778,7 +780,20 @@ export class OrderBridge extends Agent<Env> {
 					${candidate.evidenceKey}, ${conversationId}, ${candidate.phone}, ${candidate.observedAmount},
 					${candidate.confirmedAtMs}, ${candidate.orderConfirmedAtMs}, 0, NULL, ${now}, ${now}
 				)
-				ON CONFLICT (evidence_key) DO NOTHING`;
+				ON CONFLICT (evidence_key) DO UPDATE SET
+					phone = ${candidate.phone},
+					observed_amount = ${candidate.observedAmount},
+					confirmed_at_ms = ${candidate.confirmedAtMs},
+					order_confirmed_at_ms = ${candidate.orderConfirmedAtMs},
+					updated_at = ${now}`;
+		}
+		const existingPending = this.sql<{ evidence_key: string }>`
+			SELECT evidence_key FROM pending_payment_reconciles
+			WHERE conversation_id = ${conversationId}`;
+		for (const { evidence_key } of existingPending) {
+			if (!keepKeys.has(evidence_key)) {
+				void this.sql`DELETE FROM pending_payment_reconciles WHERE evidence_key = ${evidence_key}`;
+			}
 		}
 		await this.retryPendingPaymentReconciles(conversationId);
 	}
@@ -877,10 +892,10 @@ export class OrderBridge extends Agent<Env> {
 			await this.confirmMatchedPayment(client, row, lookup.match, now);
 			return;
 		}
-		this.handleNonMatchLookup(row, lookup, now);
+		await this.handleNonMatchLookup(row, lookup, now);
 	}
 
-	private handleNonMatchLookup(
+	private async handleNonMatchLookup(
 		row: PendingPaymentReconcileRow,
 		lookup:
 			| { error: unknown; kind: "error" }
@@ -889,7 +904,7 @@ export class OrderBridge extends Agent<Env> {
 			| { kind: "none" }
 			| { kind: "stale_evidence"; orderNumber: string },
 		now: number,
-	): void {
+	): Promise<void> {
 		if (lookup.kind === "error") {
 			const err = errorFields(lookup.error);
 			this.bumpPendingReconcile(row, err.message, now);
@@ -902,20 +917,34 @@ export class OrderBridge extends Agent<Env> {
 			return;
 		}
 		if (lookup.kind === "already_paid_match") {
-			this.markEvidenceReconciled(
-				row.evidence_key,
-				row.conversation_id,
-				lookup.orderNumber,
-				lookup.paymentNumber,
-				now,
-			);
-			log({
-				conversation: row.conversation_id,
-				event: "bridge_paid",
-				order_number: lookup.orderNumber,
-				outcome: "already_paid_match",
-				payment_number: lookup.paymentNumber,
-			});
+			try {
+				await this.syncPaidThreadSilently(lookup.orderNumber, row.phone);
+				this.markEvidenceReconciled(
+					row.evidence_key,
+					row.conversation_id,
+					lookup.orderNumber,
+					lookup.paymentNumber,
+					now,
+				);
+				log({
+					conversation: row.conversation_id,
+					event: "bridge_paid",
+					order_number: lookup.orderNumber,
+					outcome: "already_paid_match",
+					payment_number: lookup.paymentNumber,
+				});
+			} catch (error) {
+				const err = errorFields(error);
+				this.bumpPendingReconcile(row, err.message, now);
+				logError({
+					conversation: row.conversation_id,
+					error: err,
+					event: "bridge_paid",
+					order_number: lookup.orderNumber,
+					outcome: "error",
+					payment_number: lookup.paymentNumber,
+				});
+			}
 			return;
 		}
 		if (lookup.kind === "stale_evidence") {
@@ -964,6 +993,7 @@ export class OrderBridge extends Agent<Env> {
 				{ paymentNumber: match.paymentNumber },
 				{ signal: withTimeout() },
 			);
+			await this.syncPaidThreadSilently(match.orderNumber, row.phone);
 			this.markEvidenceReconciled(
 				row.evidence_key,
 				row.conversation_id,
@@ -971,7 +1001,6 @@ export class OrderBridge extends Agent<Env> {
 				match.paymentNumber,
 				now,
 			);
-			await this.syncPaidThreadSilently(match.orderNumber, row.phone);
 			log({
 				conversation: row.conversation_id,
 				event: "bridge_paid",
@@ -1049,13 +1078,6 @@ export class OrderBridge extends Agent<Env> {
 				createdMs <= row.confirmed_at_ms + PAYMENT_CLOCK_SKEW_MS
 			);
 		});
-		if (alreadyPaid !== undefined) {
-			return {
-				kind: "already_paid_match",
-				orderNumber: alreadyPaid.orderNumber,
-				paymentNumber: alreadyPaid.paymentNumber ?? "",
-			};
-		}
 		const unpaid = active.filter(
 			(o) =>
 				o.paymentProvider === "transfer" &&
@@ -1065,6 +1087,16 @@ export class OrderBridge extends Agent<Env> {
 		const eligible = unpaid.filter(
 			(o) => toTimestampMs(o.createdAt) <= row.confirmed_at_ms + PAYMENT_CLOCK_SKEW_MS,
 		);
+		if (alreadyPaid !== undefined) {
+			if (eligible.length > 0) {
+				return { kind: "ambiguous" };
+			}
+			return {
+				kind: "already_paid_match",
+				orderNumber: alreadyPaid.orderNumber,
+				paymentNumber: alreadyPaid.paymentNumber ?? "",
+			};
+		}
 		if (eligible.length === 0) {
 			const newer = unpaid[0];
 			return newer === undefined
@@ -1090,7 +1122,7 @@ export class OrderBridge extends Agent<Env> {
 		const threadId = await ingress.resolveOrderThread(orderNumber, phone);
 		if (threadId !== undefined) {
 			const conv = await getAgentByName(this.env.Conversation, threadId);
-			await conv.notifyOrderPaid({ orderNumber, silent: true }).catch(() => {});
+			await conv.notifyOrderPaid({ orderNumber, silent: true });
 		}
 	}
 
