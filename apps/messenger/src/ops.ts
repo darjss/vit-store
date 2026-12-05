@@ -257,6 +257,7 @@ const REASON_LABELS = new Map<string, string>([
 	["external_transfer_claim", "Төлбөрийн баримт / мэдэгдэл ирлээ"],
 	["handoff_followup", "Хэрэглэгч дахин бичлээ"],
 	["handoff_followup_photo", "Хэрэглэгч зураг/баримт явууллаа"],
+	["human_pause_bank_sent", "Бот данс явууллаа, дүнг нь хэлж өгөөрэй (ээж хариулсан чат)"],
 	["human_pause_followup", "Хэрэглэгч дахин бичлээ (ээж хариулсан чат)"],
 	["human_pause_followup_photo", "Хэрэглэгч зураг/баримт явууллаа (ээж хариулсан чат)"],
 	["missing_item", "Бараа дутуу ирсэн"],

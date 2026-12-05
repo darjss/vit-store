@@ -364,6 +364,15 @@ const resolveDetailsWithoutPending = async (
 		: { kind: "external_details", phone: opts.phone };
 };
 
+// The bank details for a chat the admin runs: a total only when exactly one unpaid DB
+// order backs it, never an "already paid" guess from an older order.
+export const resolveBankAsk = async (env: Env, phone: string) => {
+	const action = await resolveDetailsWithoutPending(env, await lookupDbOrdersByPhone(env, phone), {
+		phone,
+	});
+	return action.kind === "db_order_details" ? action : undefined;
+};
+
 const resolveNoPendingPayment = async (
 	env: Env,
 	deps: ToolDeps,

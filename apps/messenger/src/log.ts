@@ -67,6 +67,12 @@ export type LogEvent =
 			thread: string;
 			to: string;
 	  }
+	| {
+			event: "bank_ask";
+			order_number?: string;
+			outcome: "account_only" | "order_total";
+			thread: string;
+	  }
 	| { event: "history_prefill"; outcome: string; thread: string }
 	| { event: "human_pause"; human_at: string; light?: boolean; thread: string }
 	| {

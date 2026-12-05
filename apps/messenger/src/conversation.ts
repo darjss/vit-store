@@ -43,7 +43,7 @@ import {
 	type PaymentTickResult,
 } from "./conversation-payments";
 import { ConversationStore, type InboxRow, type TurnOutcome } from "./conversation-store";
-import { HANDOFF, IMAGE_UNREADABLE, STOREPAY_LINK } from "./copy";
+import { formatExternalBankDetails, HANDOFF, IMAGE_UNREADABLE, STOREPAY_LINK } from "./copy";
 import type { Env } from "./env";
 import { errorFields, log, logError, turnFailedLog, turnLog } from "./log";
 import { createModel, modelName, providerOptions } from "./model";
@@ -54,6 +54,7 @@ import { sendTelegramAlert } from "./telegram";
 import {
 	createTools,
 	handoffInputSchema,
+	resolveBankAsk,
 	replyInputSchema,
 	type AdProduct,
 	type PaymentAction,
@@ -508,7 +509,9 @@ export class Conversation extends Agent<Env> {
 			{ allowIdleReset, hasPhoto, kind: "customer_message", text: item.text },
 			now,
 		);
-		const hasFollowupAlert = effects.some((e) => e.kind === "send_followup_alert");
+		const hasFollowupAlert = effects.some(
+			(e) => e.kind === "send_followup_alert" || e.kind === "answer_bank_ask",
+		);
 		if (!hasFollowupAlert && next !== current) {
 			this.store.setControlState(next);
 		}
@@ -560,9 +563,42 @@ export class Conversation extends Agent<Env> {
 				if (!sent) {
 					alertFailed = true;
 				}
+			} else if (effect.kind === "answer_bank_ask") {
+				const sent = await this.answerBankAsk(row, item, recentMessages);
+				if (!sent) {
+					alertFailed = true;
+				}
 			}
 		}
 		return { alertFailed, runBotTurn };
+	}
+
+	// Sends the bank account in a chat the admin runs. With one unpaid DB order for
+	// the customer's phone it also lists the items and total, with no alert.
+	// Otherwise the customer gets the account and the admin is asked for the amount.
+	private async answerBankAsk(
+		row: InboxRow,
+		item: InboundItem,
+		recentMessages: Array<ListedMessage>,
+	): Promise<boolean> {
+		const io = this.io();
+		const saved = this.store.checkout().phone;
+		const phone = saved ?? incomingPhones(recentMessages)[0];
+		const order = phone === undefined ? undefined : await resolveBankAsk(this.env, phone);
+		log({
+			event: "bank_ask",
+			order_number: order?.orderNumber,
+			outcome: order === undefined ? "account_only" : "order_total",
+			thread: this.name ?? "",
+		});
+		if (order !== undefined) {
+			await dispatchPaymentAction(io, `bank_ask:${row.event_id}`, order);
+			return true;
+		}
+		await io.sendPart(`bank_ask:${row.event_id}:account`, {
+			message: formatExternalBankDetails(phone),
+		});
+		return this.sendFollowupAlert(row, item, "human_pause_bank_sent");
 	}
 
 	private shouldAffirmativeConfirm(item: InboundItem, queueEmpty: boolean): boolean {

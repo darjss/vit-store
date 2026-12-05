@@ -7,6 +7,14 @@ export const HUMAN_URGENT_SILENCE_MS = 30 * 60_000;
 export const PAYMENT_URGENT_RE =
 	/(?:данс|мөнгө|шилжүүл|төлбөр|төлсөн|тооцоо|баримт|dans|mungu|mongo|mongoo|shiljuul|tulbur|tolbor|tootsoo|barimt)/iu;
 
+// "Which account?" or "how much do I send?", but not "I sent it".
+const BANK_ASK_RE =
+	/(?:данс|dans)|(?:хэд|hed)\S*\s+(?:\S+\s+)?(?:шилжүүл|төлө|хий|shiljuul|tulu|hii)/iu;
+const PAID_CLAIM_RE =
+	/(?:шилжүүл(?:сэн|лээ|чих)|хий(?:сэн|лээ|чих)|төл(?:сөн|лөө|чих)|shiljuulsen|tulsun|hiisen)/iu;
+
+export const isBankAsk = (text: string) => BANK_ASK_RE.test(text) && !PAID_CLAIM_RE.test(text);
+
 export const botActiveControlSchema = v.object({
 	resumedAt: v.optional(v.number()),
 	resumedBy: v.optional(v.picklist(["admin", "idle_reset"])),
@@ -49,6 +57,7 @@ export type ControlEvent =
 	| { at: number; kind: "human_replied" };
 
 export type ControlEffect =
+	| { kind: "answer_bank_ask" }
 	| { kind: "clear_handoff_in_ingress" }
 	| { kind: "record_handoff_in_ingress"; reason: string; summary: string }
 	| { kind: "run_bot_turn" }
@@ -222,6 +231,15 @@ const transitionHumanActiveMessage = (
 	const momSilentLongEnough = now - current.lastHumanAt >= HUMAN_URGENT_SILENCE_MS;
 	const alertCooledDown =
 		current.lastAlertAt === undefined || now - current.lastAlertAt >= HANDOFF_FOLLOWUP_THROTTLE_MS;
+
+	// The bank account never changes, so the bot answers this one itself while
+	// the admin is away. The chat stays with the admin.
+	if (!hasPhoto && isBankAsk(text) && momSilentLongEnough && alertCooledDown) {
+		return {
+			effects: [{ kind: "answer_bank_ask" }],
+			next: { ...current, lastAlertAt: now, lastCustomerAt },
+		};
+	}
 
 	if (urgent && momSilentLongEnough && alertCooledDown) {
 		return {
