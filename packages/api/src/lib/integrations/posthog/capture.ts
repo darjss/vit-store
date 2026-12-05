@@ -1,5 +1,6 @@
 import { env, waitUntil } from "cloudflare:workers";
 import { type EventMessage, PostHog } from "posthog-node";
+import type { orderSource } from "~/lib/constants";
 import type { ConfirmPaymentSource } from "~/lib/payments/transfer-confirmation";
 
 let client: PostHog | null = null;
@@ -38,8 +39,7 @@ function capture(phone: string, event: string, properties: EventMessage["propert
 	waitUntil(send().catch(() => {}));
 }
 
-/** Where an Order was entered: storefront checkout, the Messenger bot, or the admin (dashboard or Telegram bot). */
-export type OrderSource = "web" | "messenger" | "admin";
+export type OrderSource = (typeof orderSource)[number];
 
 type OrderLine = { price: number; productId: number; quantity: number };
 

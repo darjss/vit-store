@@ -1,0 +1,1 @@
+ALTER TABLE "ecom_vit_order" ADD COLUMN "source" text;

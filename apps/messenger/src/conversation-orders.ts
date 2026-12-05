@@ -27,9 +27,6 @@ export type ModifyOrderResult = {
 };
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60_000;
-// Before 12:00 UB, Tsogzolmaa's afternoon courier hasn't left yet, so unpaid
-// same-day swaps/cancels can still be sent as a #seq correction ping.
-const MORNING_CUTOFF_UB_HOUR = 12;
 
 type DispatchInfo = {
 	dispatched: boolean;
@@ -83,7 +80,6 @@ const getDispatchInfo = async (io: ConversationIO, orderNumber: string): Promise
 const canAutoMutateItems = (
 	dbOrder: DispatchableOrder,
 	localPayment: Payment | undefined,
-	dispatch: DispatchInfo,
 ): { ok: true } | { ok: false; reason: string } => {
 	if (dbOrder.status !== "pending" && dbOrder.status !== "created") {
 		return { ok: false, reason: `order_${dbOrder.status}` };
@@ -96,14 +92,9 @@ const canAutoMutateItems = (
 	) {
 		return { ok: false, reason: "paid_requires_admin" };
 	}
-	if (!dispatch.dispatched) {
-		return { ok: true };
-	}
-	const nowClock = ubClock();
-	if (dispatch.ubDate === nowClock.date && nowClock.hour < MORNING_CUTOFF_UB_HOUR) {
-		return { ok: true };
-	}
-	return { ok: false, reason: "dispatched_afternoon" };
+	// Unpaid orders change at any hour, even after dispatch: Tsogzolmaa gets a
+	// #seq correction, and nobody has to relay it by hand.
+	return { ok: true };
 };
 
 type HeaderPatch = { address?: string; customerPhone?: string; id: number; notes?: string };
@@ -178,7 +169,7 @@ const handleCancelOrder = async (
 	localPayment: Payment | undefined,
 	dispatch: DispatchInfo,
 ): Promise<ModifyOrderResult> => {
-	const guard = canAutoMutateItems(dbOrder, localPayment, dispatch);
+	const guard = canAutoMutateItems(dbOrder, localPayment);
 	if (!guard.ok) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: guard.reason };
 	}
@@ -198,7 +189,7 @@ const handleCancelOrder = async (
 			io.env,
 			dbOrder.orderNumber,
 			dispatch.seq,
-			"ЦУЦАЛСАН (харилцагч цуцаллаа)",
+			"ЦУЦАЛСАН, хүргэхгүй (харилцагч цуцаллаа). Хүргэлтэд гарсан бол буцаагаарай.",
 			"cancel",
 		);
 		await sendTelegramOpsNote(
@@ -240,7 +231,7 @@ const handleSwapItems = async (
 	dispatch: DispatchInfo,
 	input: ModifyOrderInput,
 ): Promise<ModifyOrderResult> => {
-	const guard = canAutoMutateItems(dbOrder, localPayment, dispatch);
+	const guard = canAutoMutateItems(dbOrder, localPayment);
 	if (!guard.ok) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: guard.reason };
 	}

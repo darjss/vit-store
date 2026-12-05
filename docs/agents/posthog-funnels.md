@@ -107,6 +107,6 @@ DB orders in those windows: 6 (7d) and 26 (30d). PostHog had an `order_created` 
 - Server captures go through `waitUntil` from `cloudflare:workers`, so they survive the response.
 - `payment_confirmed` gets `confirmation_source`, `content_ids` and `products` with prices. It also fires for admin order create with paid status, admin order edit to paid, and admin manual payment create.
 - `order_created` fires for admin orders too and carries `source`, items and `content_ids`. `$revenue` moved to `order_value`.
-- The Messenger bot's store client sends `X-Vit-Client: messenger`, so its orders get `source: messenger`.
+- Checkout sets `source` from the `X-Admin-Bot-Token` header, not a client header. Requests with a valid token become `messenger`, or `admin` for hand-closed orders the bridge imports. All others become `web`. The same value is stored in `ecom_vit_order.source`.
 - `order_placed` and the unused `identifyUserServerSide` are removed.
 - Checkout awaits `identify` before creating the order. Before, 3 of 26 web orders in 30 days never stitched to their browser history.

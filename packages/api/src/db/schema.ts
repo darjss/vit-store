@@ -13,6 +13,7 @@ import {
 } from "drizzle-orm/pg-core";
 import {
 	deliveryProvider,
+	orderSource,
 	orderStatus,
 	paymentProvider,
 	paymentStatus,
@@ -250,6 +251,7 @@ export const OrdersTable = createTable(
 		id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
 		notes: text("notes"),
 		orderNumber: varchar("order_number", { length: 8 }).notNull(),
+		source: text("source", { enum: orderSource }),
 		status: text("status", {
 			enum: orderStatus,
 		}).notNull(),

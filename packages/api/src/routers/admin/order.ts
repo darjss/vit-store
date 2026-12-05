@@ -225,6 +225,7 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 						deliveryProvider: input.deliveryProvider,
 						notes: input.notes ?? null,
 						orderNumber,
+						source: "admin",
 						status: input.status,
 						total: orderTotal,
 					});
