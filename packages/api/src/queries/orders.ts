@@ -26,6 +26,7 @@ import {
 	SalesTable,
 } from "~/db/schema";
 import { logger } from "~/lib/logger";
+import type { orderSource } from "~/lib/constants";
 import type { TransactionType } from "~/lib/types";
 import {
 	type deliveryProvider,
@@ -38,6 +39,7 @@ import {
 } from "~/lib/utils";
 
 type OrderStatus = (typeof orderStatus)[number];
+type OrderSource = (typeof orderSource)[number];
 type DeliveryProvider = (typeof deliveryProvider)[number];
 
 function resolveDateRange(date?: string): { end: Date; start: Date } | null {
@@ -181,6 +183,7 @@ export const orderQueries = {
 				deliveryProvider: DeliveryProvider;
 				notes: string | null;
 				orderNumber: string;
+				source: OrderSource;
 				status: OrderStatus;
 				total: number;
 			},

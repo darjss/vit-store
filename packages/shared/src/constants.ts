@@ -11,6 +11,9 @@ export const orderStatus = [
 
 export const paymentProvider = ["qpay", "transfer", "cash"] as const;
 
+/** Where an order was entered: storefront checkout, the Messenger bot, or an admin (dashboard, Telegram bot, or a hand-closed Messenger order). */
+export const orderSource = ["web", "messenger", "admin"] as const;
+
 /**
  * Bank transfer (Данс) payment option toggle.
  * Set to true to re-enable the transfer tab at checkout and the

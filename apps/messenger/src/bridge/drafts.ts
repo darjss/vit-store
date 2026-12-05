@@ -53,6 +53,7 @@ export const createDraftOrder = async (
 			paymentProvider: "transfer",
 			phoneNumber: draft.phone,
 			products: draft.items.map((i) => ({ productId: i.productId, quantity: i.qty })),
+			source: "admin",
 		},
 		{ signal: withTimeout() },
 	);
