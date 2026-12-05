@@ -234,22 +234,6 @@ export const sendPackerUpdate = async (
 	}
 };
 
-export const formatMomDispatchNotice = (order: DispatchableOrder, seq: number): string => {
-	const paid = order.paymentStatus === "success";
-	const source =
-		order.paymentProvider === "qpay"
-			? "Вэб (QPay төлөгдсөн)"
-			: paid
-				? "Шилжүүлэг төлөгдсөн"
-				: "Хүргэлт дээр шилжүүлнэ";
-	const itemCount = order.products.reduce((s, p) => s + p.quantity, 0);
-	return [
-		`📤 Цогзолмаа руу #${seq} илгээлээ`,
-		`№${order.orderNumber} · ${mnt(order.total)} (${itemCount}ш) · ${source}`,
-		`Утас: ${order.customerPhone}`,
-	].join("\n");
-};
-
 const REASON_LABELS = new Map<string, string>([
 	["bot_failed", "Бот алдаа заасан"],
 	["catalog_payment_quoted", "Каталогийн үнээр дүн + данс явууллаа"],

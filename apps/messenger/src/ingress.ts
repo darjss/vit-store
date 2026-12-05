@@ -15,7 +15,6 @@ import {
 	fetchPendingOrders,
 	fetchTodayOrders,
 	formatDailySummary,
-	formatMomDispatchNotice,
 	seededSeqForDate,
 	sendOrderToPacker,
 	shouldAutoDispatchOrder,
@@ -470,7 +469,6 @@ export class Ingress extends Agent<Env> {
 			void this.sql`
 				INSERT OR IGNORE INTO dispatched_orders (order_number, ub_date, seq, total, paid, dispatched_at)
 				VALUES (${order.orderNumber}, ${ubDate}, ${seq}, ${order.total}, ${order.paymentStatus === "success" ? 1 : 0}, ${now})`;
-			await sendTelegramOpsNote(this.env, formatMomDispatchNotice(order, seq)).catch(() => {});
 			return seq;
 		} finally {
 			this.dispatching.delete(order.orderNumber);
@@ -509,13 +507,6 @@ export class Ingress extends Agent<Env> {
 		if (isDelivery && text.length > 0) {
 			this.setOpsMeta("last_packer_update", `"${text.slice(0, 80)}" (${time})`);
 		}
-		const lines = [
-			isDelivery
-				? `📦 Цогзолмаа (${time}): ${text}`
-				: `💬 Цогзолмаа (${time}): ${text || "[зураг]"}`,
-			...(photoUrl ? [`Зураг: ${photoUrl}`] : []),
-		];
-		await sendTelegramOpsNote(this.env, lines.join("\n")).catch(() => {});
 	}
 
 	private isDispatched(orderNumber: string): boolean {

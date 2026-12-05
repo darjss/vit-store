@@ -19,6 +19,7 @@ import {
 } from "~/lib/session/checkout-access";
 import { getDeliveryAddressZones } from "~/lib/integrations/delivery";
 import {
+	type OrderSource,
 	trackOrderCreatedServerSide,
 	trackQpayInvoiceCreatedServerSide,
 } from "~/lib/integrations/posthog";
@@ -97,12 +98,6 @@ async function prepareOrderCheckout(ctx: Context, normalizedProducts: Array<Cart
 }
 
 type CheckoutTx = Parameters<Parameters<Context["db"]["transaction"]>[0]>[0];
-
-type OrderSource = "messenger" | "web";
-
-// The Messenger bot's store client sends this header (apps/messenger/src/store.ts).
-const orderSource = (ctx: Context): OrderSource =>
-	ctx.c.req.header("x-vit-client") === "messenger" ? "messenger" : "web";
 
 // Only the authenticated Messenger worker may create pay-after-delivery or
 // pre-selected transfer orders on the public checkout endpoint.
@@ -255,6 +250,7 @@ async function insertFreshCheckout(
 		paymentNumberGenerated: string;
 		productById: Map<number, CheckoutProduct>;
 		provider: "qpay" | "transfer";
+		source: OrderSource;
 		total: number;
 	},
 ) {
@@ -267,6 +263,7 @@ async function insertFreshCheckout(
 			deliveryProvider: "tu-delivery",
 			notes: input.notes ?? null,
 			orderNumber: params.orderNumber,
+			source: params.source,
 			status: params.payAfterDelivery ? "pending" : "created",
 			total: params.total,
 		})
@@ -442,8 +439,9 @@ export const order = router({
 			const paymentNumberGenerated = generatePaymentNumber();
 			const customerPhone = Number(input.phoneNumber);
 			const submittedFingerprint = cartFingerprint(normalizedProducts);
-			const source = orderSource(ctx);
 			const botAuthed = await isAuthenticatedBot(ctx);
+			// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
+			const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
 			const payAfterDelivery = botAuthed && input.payAfterDelivery === true;
 			const provider: "qpay" | "transfer" =
 				botAuthed && input.paymentProvider === "transfer" ? "transfer" : "qpay";

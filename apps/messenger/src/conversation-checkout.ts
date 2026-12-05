@@ -23,6 +23,7 @@ import {
 	formatItemSelected,
 	formatOrderCreated,
 	MESSENGER_BANK_TRANSFER,
+	mnt,
 	NEEDS_ADDRESS,
 	NEEDS_APT,
 	NEEDS_DELIVERY,
@@ -31,6 +32,7 @@ import {
 } from "./copy";
 import { errorFields, log, logError } from "./log";
 import { storeClient, withTimeout } from "./store";
+import { sendTelegramOpsNote } from "./telegram";
 import type { CartItemInput } from "./tools";
 
 export const cartReplace = async (
@@ -160,6 +162,32 @@ const sendOrderCreated = async (
 	});
 };
 
+// One Telegram card per bot order, once the bot has the product, address and phone.
+const notifyBotOrder = async (
+	io: ConversationIO,
+	key: string,
+	checkout: Checkout & { address: string; phone: string },
+	row: Payment,
+	lines: Array<CartLine>,
+): Promise<void> => {
+	if (io.store.outboxHas(key)) {
+		return;
+	}
+	const name = io.customerName();
+	const text = [
+		`🛒 Ботын захиалга №${row.orderNumber} · ${mnt(row.total)}`,
+		...(name ? [`👤 ${name}`] : []),
+		...lines.map((l) => `• ${l.name} ×${l.qty}`),
+		`Хаяг: ${checkout.address}`,
+		`Утас: ${checkout.phone}`,
+		checkout.countryside ? "Хөдөө · шилжүүлгээ хүлээнэ" : "УБ · хүргэлт дээр төлнө",
+	].join("\n");
+	const res = await sendTelegramOpsNote(io.env, text).catch(() => undefined);
+	if (res?.ok) {
+		io.store.markOutbox(key);
+	}
+};
+
 const createOrder = async (
 	io: ConversationIO,
 	key: string,
@@ -202,6 +230,7 @@ const createOrder = async (
 		io.store.deleteMeta("delivery_source");
 		io.store.deleteMeta("last_shown_product_id");
 		await sendOrderCreated(io, row, `${key}:order`, lines);
+		await notifyBotOrder(io, `${key}:order_tg`, checkout, row, lines);
 		log({
 			countryside: checkout.countryside,
 			event: "order",

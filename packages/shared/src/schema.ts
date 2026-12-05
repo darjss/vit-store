@@ -311,6 +311,8 @@ export const newOrderSchema = v.object({
 			quantity: v.number(),
 		}),
 	),
+	// Honored only for the authenticated Messenger worker.
+	source: v.optional(v.picklist(["messenger", "admin"])),
 });
 
 export type newOrderType = v.InferOutput<typeof newOrderSchema>;
