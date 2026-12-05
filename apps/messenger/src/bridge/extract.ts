@@ -8,6 +8,7 @@ import * as v from "valibot";
 export type ChatMessage = {
 	at: string;
 	direction: "incoming" | "outgoing";
+	id?: string;
 	photos: Array<{ data: Uint8Array; mediaType: string }>;
 	text: string;
 };
@@ -28,6 +29,8 @@ export type ReasoningEffort = "high" | "low" | "medium" | "none";
 
 const extractedOrderSchema = v.strictObject({
 	address: v.nullable(v.string()),
+	adminConfirmedPayment: v.boolean(),
+	adminConfirmedPaymentMsg: v.nullable(v.number()),
 	cancelled: v.boolean(),
 	cancelledAtMsg: v.nullable(v.number()),
 	confirmedAtMsg: v.number(),
@@ -89,6 +92,7 @@ Fields:
 - address: the delivery address, shortened to one line, as written.
 - pickup: true if the customer picks it up.
 - paymentSent: true ONLY when the full order is paid — after the order the customer says they paid the full amount, sends a bank transfer screenshot for the full total, sends a StorePay / zary.mn confirmation or delivery code ("Baraa huleeltseh kod"), OR sends an "[empty]" message right after bank details that is clearly a payment receipt (followed by customer thanks and admin "Za bayarlalaa", with no later payment reminder). If the customer only paid a partial amount / deposit (e.g. "250k hiichihlee", "daraa ni 135", or admin still chasing an unpaid remainder), set paymentSent to false and put the paid portion in paidAmount. paymentSentMsg is the message number of the full-payment proof/statement (null if only partially paid or unpaid).
+- adminConfirmedPayment: true ONLY when an ADMIN message after the customer's full payment/receipt explicitly acknowledges receiving payment (e.g. "За баярлалаа", "Орлоо", "Хүлээж авлаа", "Баярлалаа", or confirming shipment/completion right after a receipt, with no later payment reminder). Plain customer claims ("шилжүүлчихлээ") or customer screenshots without a subsequent ADMIN acknowledgement MUST have adminConfirmedPayment: false. adminConfirmedPaymentMsg is that ADMIN message number (null when adminConfirmedPayment is false).
 - paidAmount: amount in ₮ the customer actually paid when explicitly stated (especially on a partial payment like 250000 out of a 385000 order, or from a receipt/transfer message), or null if unpaid or no amount was stated.
 - cancelled: true only if the customer or admin explicitly cancels the order (e.g. "болилоо", "цуцаллаа", bought elsewhere) after confirmation and before delivery. A stock-delay notice ("irsengui ee" / hasn't arrived yet) without explicit cancellation is not cancelled. cancelledAtMsg is that message's number.
 

@@ -420,15 +420,17 @@ export const paymentTick = async (
 	return tickPendingPayment(io, row, live, now);
 };
 
-// Covers Mom's 5k vs 7k delivery fee delta while still rejecting partial deposits.
+// Covers Mom's 5k vs 7k delivery fee delta while still rejecting partial deposits
+// and missing/unreadable amounts.
 export const PAYMENT_AMOUNT_TOLERANCE = 5000;
 
 export const amountMatchesOrder = (
 	observedAmount: number | null | undefined,
 	orderTotal: number,
 ): boolean =>
-	observedAmount === null ||
-	observedAmount === undefined ||
+	observedAmount !== null &&
+	observedAmount !== undefined &&
+	Number.isFinite(observedAmount) &&
 	Math.abs(observedAmount - orderTotal) <= PAYMENT_AMOUNT_TOLERANCE;
 
 const tryConfirmTransferPayment = async (
@@ -456,12 +458,15 @@ const tryAutoConfirmReceipt = async (
 		paymentNumber?: string;
 		receiptAmount?: number;
 		receiptUrl?: string;
+		receiptVerified?: boolean;
 		total?: number;
 	},
 ): Promise<boolean> => {
 	if (
+		input.receiptVerified !== true ||
 		input.paymentNumber === undefined ||
 		input.receiptUrl === undefined ||
+		input.receiptAmount === undefined ||
 		input.total === undefined ||
 		!amountMatchesOrder(input.receiptAmount, input.total)
 	) {
@@ -485,21 +490,70 @@ const buildClaimAlertLines = (input: {
 	...(input.receiptUrl ? [`Баримт: ${input.receiptUrl}`] : []),
 ];
 
+const handleAlreadyPaidClaim = async (
+	io: ConversationIO,
+	key: string,
+	row: NonNullable<ReturnType<ConversationIO["store"]["paymentByNumber"]>>,
+	alertLines: Array<string>,
+	receipt?: { amount?: number; url?: string; verified?: boolean },
+): Promise<boolean> => {
+	const sameTurnReceipt =
+		receipt?.url !== undefined && row.receiptUrl !== undefined && row.receiptUrl === receipt.url;
+	await io.sendPart(`${key}:claim`, {
+		message: sameTurnReceipt ? RECEIPT_ACK : ALREADY_PAID,
+	});
+	if (receipt !== undefined && !io.store.outboxHas(`${key}:claim_alert`)) {
+		await sendExternalPaymentAlert(
+			io,
+			`${key}:claim_alert`,
+			"receipt_auto_confirmed",
+			alertLines,
+			true,
+		);
+	}
+	io.tapLog("transfer_done", "already_paid", row.paymentNumber);
+	return false;
+};
+
+const persistClaimOutcome = async (
+	io: ConversationIO,
+	row: NonNullable<ReturnType<ConversationIO["store"]["paymentByNumber"]>>,
+	confirmed: boolean,
+	receipt?: { amount?: number; url?: string; verified?: boolean },
+): Promise<void> => {
+	if (confirmed) {
+		io.store.markPaymentClaimed(row.paymentNumber, receipt);
+		io.store.markPaymentStatus(row.paymentNumber, "success");
+		io.store.markOutbox(`pay_${row.paymentNumber}:paid`);
+		io.triggerOrderDispatch(row.orderNumber);
+		return;
+	}
+	const store = storeClient(io.env);
+	const ref = { checkoutToken: row.checkoutToken, paymentNumber: row.paymentNumber };
+	await store.payment.claimTransferPaid.mutate(ref, { signal: withTimeout() }).catch(() => {});
+	io.store.markPaymentClaimed(row.paymentNumber, receipt);
+};
+
 export const claimTransfer = async (
 	io: ConversationIO,
 	key: string,
 	paymentNumber: string,
-	receipt?: { amount?: number; url?: string },
+	receipt?: { amount?: number; url?: string; verified?: boolean },
 ): Promise<boolean> => {
 	const row = io.store.paymentByNumber(paymentNumber);
 	if (row === undefined) {
 		io.tapLog("transfer_done", "no_pending", paymentNumber);
 		return false;
 	}
+	const alertLines = buildClaimAlertLines({
+		orderNumber: row.orderNumber,
+		phone: row.phone,
+		receiptAmount: receipt?.amount ?? row.receiptAmount,
+		receiptUrl: receipt?.url ?? row.receiptUrl,
+		total: row.total,
+	});
 	if (row.status === "success") {
-		await io.sendPart(`${key}:claim`, { message: ALREADY_PAID });
-		io.tapLog("transfer_done", "already_paid", paymentNumber);
-		return false;
+		return handleAlreadyPaidClaim(io, key, row, alertLines, receipt);
 	}
 	if (row.status !== "pending") {
 		io.tapLog("transfer_done", "not_pending", paymentNumber);
@@ -509,32 +563,17 @@ export const claimTransfer = async (
 		paymentNumber,
 		receiptAmount: receipt?.amount,
 		receiptUrl: receipt?.url,
+		receiptVerified: receipt?.verified,
 		total: row.total,
 	});
-	if (confirmed) {
-		io.store.markPaymentClaimed(paymentNumber, receipt);
-		io.store.markPaymentStatus(paymentNumber, "success");
-		io.store.markOutbox(`pay_${paymentNumber}:paid`);
-		io.triggerOrderDispatch(row.orderNumber);
-		await io.sendPart(`${key}:claim`, { message: RECEIPT_ACK });
-	} else {
-		const store = storeClient(io.env);
-		const ref = { checkoutToken: row.checkoutToken, paymentNumber };
-		await store.payment.claimTransferPaid.mutate(ref, { signal: withTimeout() }).catch(() => {});
-		io.store.markPaymentClaimed(paymentNumber, receipt);
-		await io.sendPart(`${key}:claim`, { message: CLAIM_ACK });
-	}
+	await persistClaimOutcome(io, row, confirmed, receipt);
+	await io.sendPart(`${key}:claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
 	await sendExternalPaymentAlert(
 		io,
 		`${key}:claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "transfer_claim",
-		buildClaimAlertLines({
-			orderNumber: row.orderNumber,
-			phone: row.phone,
-			receiptAmount: receipt?.amount,
-			receiptUrl: receipt?.url,
-			total: row.total,
-		}),
+		alertLines,
+		true,
 	);
 	const action = confirmed ? "receipt_confirmed" : "claimed";
 	io.tapLog("transfer_done", action, paymentNumber);
@@ -795,6 +834,7 @@ const sendExternalPaymentAlert = async (
 	alertKey: string,
 	reason: string,
 	extraLines: Array<string>,
+	required = false,
 ): Promise<void> => {
 	if (io.store.outboxHas(alertKey)) {
 		return;
@@ -809,6 +849,10 @@ const sendExternalPaymentAlert = async (
 	}).catch(() => undefined);
 	if (res?.ok) {
 		io.store.markOutbox(alertKey);
+		return;
+	}
+	if (required) {
+		throw new Error(`Telegram payment alert failed (${reason})`);
 	}
 };
 
@@ -821,21 +865,27 @@ const handleExternalClaim = async (
 		phone?: string;
 		receiptAmount?: number;
 		receiptUrl?: string;
+		receiptVerified?: boolean;
 		replyText?: string;
 		total?: number;
 	},
 ): Promise<string> => {
-	const confirmed = await tryAutoConfirmReceipt(io, opts);
+	const confirmedKey = `${turnId}:ext_confirmed`;
+	const confirmed = io.store.outboxHas(confirmedKey) || (await tryAutoConfirmReceipt(io, opts));
+	if (confirmed) {
+		io.store.markOutbox(confirmedKey);
+	}
+	const phone = opts.phone ?? io.store.checkout().phone;
 	await io.sendPart(`${turnId}:ext_claim`, { message: confirmed ? RECEIPT_ACK : CLAIM_ACK });
 	if (opts.replyText) {
 		await io.sendPart(`${turnId}:claim_reply`, { message: opts.replyText });
 	}
-	const phone = opts.phone ?? io.store.checkout().phone;
 	await sendExternalPaymentAlert(
 		io,
 		`${turnId}:ext_claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "external_transfer_claim",
 		buildClaimAlertLines({ ...opts, phone }),
+		true,
 	);
 	if (confirmed && opts.paymentNumber !== undefined) {
 		log({
@@ -959,6 +1009,7 @@ export const dispatchPaymentAction = async (
 			phone: action.phone,
 			receiptAmount: action.receiptAmount,
 			receiptUrl,
+			receiptVerified: action.receiptVerified,
 			replyText: action.replyText,
 			total: action.total,
 		});
@@ -967,6 +1018,7 @@ export const dispatchPaymentAction = async (
 		await claimTransfer(io, turnId, action.paymentNumber, {
 			amount: action.receiptAmount,
 			url: receiptUrl,
+			verified: action.receiptVerified,
 		});
 		if (action.replyText) {
 			await io.sendPart(`${turnId}:claim_reply`, { message: action.replyText });
