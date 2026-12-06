@@ -84,6 +84,25 @@ const closestPayment = (total: number, candidates: Array<KhanCreditCandidate>) =
 				b.createdAt.getTime() - a.createdAt.getTime(),
 		)[0];
 
+const MAX_POOLED_CREDITS = 8;
+
+// The smallest group of earlier credits that, with the new one, lands within
+// the tolerance of the payment. An unrelated earlier credit for the same phone
+// is left out instead of spoiling the sum.
+const bestCreditGroup = (amount: number, target: number, pooled: Array<PooledCredit>) => {
+	let best: { diff: number; ids: Array<number> } | null = null;
+	for (let mask = 1; mask < 1 << pooled.length; mask++) {
+		const group = pooled.filter((_, index) => (mask & (1 << index)) !== 0);
+		const diff = Math.abs(group.reduce((sum, credit) => sum + credit.amount, amount) - target);
+		const better =
+			best === null || diff < best.diff || (diff === best.diff && group.length < best.ids.length);
+		if (diff <= PAYMENT_AMOUNT_TOLERANCE && better) {
+			best = { diff, ids: group.map((credit) => credit.id) };
+		}
+	}
+	return best?.ids ?? null;
+};
+
 // Picks the payment a credit pays. A credit alone pays a payment within the
 // tolerance. Otherwise it joins earlier unmatched credits that name the same
 // payment, which covers a customer splitting one order into two transfers.
@@ -101,20 +120,17 @@ export function pickKhanCreditPayment(input: {
 	}
 	const newestFirst = candidates.toSorted((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 	for (const candidate of newestFirst) {
-		const pooled = input.unmatched.filter(
-			(credit) =>
-				credit.id !== input.credit.id &&
-				refersTo(khanCreditReferences(credit.reference), candidate),
-		);
-		if (pooled.length === 0) {
-			continue;
-		}
-		const total = pooled.reduce((sum, credit) => sum + credit.amount, input.credit.amount);
-		if (closestPayment(total, [candidate])) {
-			return {
-				creditIds: [input.credit.id, ...pooled.map((credit) => credit.id)],
-				paymentNumber: candidate.paymentNumber,
-			};
+		const pooled = input.unmatched
+			.filter(
+				(credit) =>
+					credit.id !== input.credit.id &&
+					refersTo(khanCreditReferences(credit.reference), candidate),
+			)
+			.toSorted((a, b) => b.id - a.id)
+			.slice(0, MAX_POOLED_CREDITS);
+		const group = bestCreditGroup(input.credit.amount, candidate.amount, pooled);
+		if (group) {
+			return { creditIds: [input.credit.id, ...group], paymentNumber: candidate.paymentNumber };
 		}
 	}
 	return null;

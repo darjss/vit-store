@@ -48,16 +48,20 @@ export async function ingestKhanCreditSms(text: string): Promise<KhanSmsResult> 
 
 	const q = paymentQueries.store;
 	const fingerprint = await khanCreditFingerprint(credit);
-	const id = await q.insertKhanCredit({
+	const inserted = await q.insertKhanCredit({
 		amount: credit.amount,
 		fingerprint,
 		reference: credit.reference,
 	});
-	if (id === null) {
-		const existing = await q.getKhanCreditByFingerprint(fingerprint);
-		return existing?.paymentNumber
-			? confirmedResult(existing.paymentNumber)
-			: { status: "duplicate" };
+	// A repeated SMS for a credit that already paid returns that result. One
+	// still unmatched, say because the first attempt failed, is matched again.
+	const existing = inserted === null ? await q.getKhanCreditByFingerprint(fingerprint) : null;
+	if (existing?.paymentNumber) {
+		return confirmedResult(existing.paymentNumber);
+	}
+	const id = inserted ?? existing?.id;
+	if (id === undefined) {
+		return { status: "duplicate" };
 	}
 
 	const now = Date.now();

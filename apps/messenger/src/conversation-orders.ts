@@ -1,6 +1,4 @@
 import { bankTransfer } from "@vit/shared/constants";
-import { getAgentByName } from "agents";
-
 import { isCountrysideAddress, normalizePhone, PHONE_RE } from "./cart";
 import type { ConversationIO } from "./conversation-io";
 import { PAYMENT_DEADLINE_MS } from "./conversation-payments";
