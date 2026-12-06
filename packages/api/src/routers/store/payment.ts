@@ -1,7 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { paymentQueries } from "@vit/api/queries";
 import { confirmPaymentAndNotify } from "@vit/api/lib/payments/transfer-confirmation";
-import { bankTransfer, formatTransferAccountNumber } from "@vit/shared/constants";
+import { bankTransfer } from "@vit/shared/constants";
 import { and, eq } from "drizzle-orm";
 import * as v from "valibot";
 import { db } from "~/db/client";
@@ -12,7 +12,6 @@ import {
 	trackQpayInvoiceFailedServerSide,
 } from "~/lib/integrations/posthog";
 import { assertCanAccessPayment } from "~/lib/session/checkout-access";
-import { getTransferReconciliationStub } from "~/lib/durable-objects";
 import { kv } from "~/lib/kv";
 import {
 	checkQpayInvoice,
@@ -277,11 +276,7 @@ export const payment = router({
 					provider: payment.provider,
 					status: payment.status,
 					total: payment.order.total,
-					transferAccount: {
-						accountName: ctx.c.env.KHAAN_ACCOUNT_NAME || bankTransfer.accountName,
-						accountNumber: formatTransferAccountNumber(ctx.c.env.KHAAN_ACCOUNT_NUMBER),
-						bankName: bankTransfer.bankName,
-					},
+					transferAccount: bankTransfer,
 				};
 			} catch (error) {
 				if (error instanceof TRPCError) {
@@ -338,33 +333,6 @@ export const payment = router({
 				});
 			}
 		}),
-	getTransferReconciliationStatus: publicProcedure
-		.input(
-			v.object({
-				checkoutToken: v.optional(v.string()),
-				paymentNumber: v.string(),
-			}),
-		)
-		.query(async ({ ctx, input }) => {
-			try {
-				await assertCanAccessPayment(ctx, input.paymentNumber, input.checkoutToken);
-				const reconciler = getTransferReconciliationStub(ctx.c.env, input.paymentNumber);
-				return await reconciler.getStatus();
-			} catch (error) {
-				if (error instanceof TRPCError) {
-					throw error;
-				}
-				ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
-					event: "payment.transfer_reconciliation_status_failed",
-					paymentNumber: input.paymentNumber,
-				});
-				throw new TRPCError({
-					cause: error,
-					code: "INTERNAL_SERVER_ERROR",
-					message: "Failed to get transfer reconciliation status",
-				});
-			}
-		}),
 	selectTransfer: publicProcedure
 		.input(
 			v.object({
@@ -393,18 +361,6 @@ export const payment = router({
 					ctx.log.info("payment.provider_selected", {
 						paymentNumber: input.paymentNumber,
 						provider: "transfer",
-					});
-				}
-				try {
-					const reconciler = getTransferReconciliationStub(ctx.c.env, input.paymentNumber);
-					await reconciler.start({ paymentNumber: input.paymentNumber });
-				} catch (reconciliationError) {
-					ctx.log.warn("payment.transfer_reconciliation_start_failed", {
-						error:
-							reconciliationError instanceof Error
-								? reconciliationError.message
-								: String(reconciliationError),
-						paymentNumber: input.paymentNumber,
 					});
 				}
 				return { provider: "transfer" as const };
@@ -458,23 +414,11 @@ export const payment = router({
 					});
 				}
 
-				if (claim.outcome === "changed" || claim.outcome === "already_claimed") {
-					if (payment.provider !== "transfer") {
-						await q.changePaymentToTransfer(input.paymentNumber);
-					}
-
-					try {
-						const reconciler = getTransferReconciliationStub(ctx.c.env, input.paymentNumber);
-						await reconciler.start({ paymentNumber: input.paymentNumber });
-					} catch (reconciliationError) {
-						ctx.log.warn("payment.transfer_reconciliation_start_failed", {
-							error:
-								reconciliationError instanceof Error
-									? reconciliationError.message
-									: String(reconciliationError),
-							paymentNumber: input.paymentNumber,
-						});
-					}
+				if (
+					(claim.outcome === "changed" || claim.outcome === "already_claimed") &&
+					payment.provider !== "transfer"
+				) {
+					await q.changePaymentToTransfer(input.paymentNumber);
 				}
 
 				try {

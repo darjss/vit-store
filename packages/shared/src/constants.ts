@@ -125,25 +125,20 @@ export const productColors = [
 // for routing but does not change the fee.
 export const deliveryFee = 7000;
 
-// Single source of truth for the bank-transfer destination shown to customers
-// (storefront payment page AND the Messenger payment surface, #25). The transfer
-// reference is the customer's own phone number, supplied per order — never part
-// of this static account record.
+// The one bank-transfer destination shown to customers on the storefront and in
+// Messenger. The transfer reference (Utga) is the customer's own phone number.
+// The admin's iPhone forwards this account's Khan credit SMS to the messenger
+// worker, which confirms the matching payment (ADR 0013).
 export const bankTransfer = {
-	accountName: "Aviddaram Bazarragchaa",
-	accountNumber: "MN080005005041724145",
+	accountName: "Batdelger Jigjidsuren",
+	accountNumber: "MN070005005011147435",
 	bankName: "Хаан банк",
 } as const;
 
-// Khaan Bank's API (TransferReconciliationObject) requires the 10-digit account
-// number from env, while customer-facing payment screens show the full IBAN.
-export const formatTransferAccountNumber = (raw?: string | null): string => {
-	const trimmed = raw?.trim();
-	if (!trimmed || bankTransfer.accountNumber.endsWith(trimmed)) {
-		return bankTransfer.accountNumber;
-	}
-	return trimmed;
-};
+// How far a transferred amount may sit from the payment amount and still count
+// as paying it. Covers the 5,000₮ vs 7,000₮ delivery fee the admin sometimes
+// quotes, while rejecting partial deposits.
+export const PAYMENT_AMOUNT_TOLERANCE = 5000;
 
 export const productTagSuggestions = [
 	"витамин",

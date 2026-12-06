@@ -1,3 +1,4 @@
+import { bankTransfer, PAYMENT_AMOUNT_TOLERANCE } from "@vit/shared/constants";
 import * as v from "valibot";
 
 import type { ConversationIO } from "./conversation-io";
@@ -9,7 +10,6 @@ import {
 	formatExternalBankDetails,
 	formatPaid,
 	formatReminder,
-	MESSENGER_BANK_TRANSFER,
 	mnt,
 	RECEIPT_ACK,
 	TRANSFER_PROMPT,
@@ -26,19 +26,12 @@ const LONG_WATCH_CUTOFF_MS = 48 * 60 * 60_000;
 const UB_REMINDER_DELAY_MS = 6 * 60 * 60_000;
 const UB_SHIPPED_FALLBACK_MS = 8 * 60 * 60_000;
 const COUNTRYSIDE_REMINDER_DELAY_MS = 4 * 60 * 60_000;
-const RECON_FAIL_STATES = new Set(["timeout", "ambiguous", "failed", "auth_required"]);
 const PAYMENT_TERMINAL_FAIL = "failed";
 
 export type PaymentTickResult =
 	| { action: "failed" | "gone" | "paid_sent" | "window_end"; done: true }
 	| {
-			action:
-				| "delivered_sent"
-				| "handoff"
-				| "ops_nudged"
-				| "paid_send_failed"
-				| "reminder_sent"
-				| "wait";
+			action: "delivered_sent" | "ops_nudged" | "paid_send_failed" | "reminder_sent" | "wait";
 			done: false;
 			nextInSeconds: number;
 	  };
@@ -75,21 +68,6 @@ const fetchLiveStatus = async (
 		return { orderStatus: res.orderStatus, status: res.status };
 	} catch {
 		return { status: "error" };
-	}
-};
-
-const reconciliationStatus = async (
-	io: ConversationIO,
-	row: Payment,
-): Promise<string | undefined> => {
-	try {
-		const res = await storeClient(io.env).payment.getTransferReconciliationStatus.query(
-			{ checkoutToken: row.checkoutToken, paymentNumber: row.paymentNumber },
-			{ signal: withTimeout() },
-		);
-		return res === null ? undefined : res.status;
-	} catch {
-		return undefined;
 	}
 };
 
@@ -304,29 +282,6 @@ const maybeSendReminder = async (
 	return undefined;
 };
 
-const maybeHandoffUnmatched = async (
-	io: ConversationIO,
-	row: Payment,
-): Promise<{ handedOff: boolean; recon?: string }> => {
-	const handoffKey = `pay_${row.paymentNumber}:handoff`;
-	if (!row.claimed || io.store.outboxHas(handoffKey) || io.store.isPaused()) {
-		return { handedOff: false };
-	}
-	const recon = await reconciliationStatus(io, row);
-	if (recon === undefined || !RECON_FAIL_STATES.has(recon)) {
-		return { handedOff: false, recon };
-	}
-	const extra: Array<string> = [`Order: #${row.orderNumber} · ${row.total}₮ · ${row.phone}`];
-	if (row.receiptAmount !== undefined) {
-		extra.push(`Receipt amount: ${row.receiptAmount}₮`);
-	}
-	if (row.receiptUrl !== undefined) {
-		extra.push(`Receipt: ${row.receiptUrl}`);
-	}
-	await io.handoffToAdmin("payment_unmatched", handoffKey, extra);
-	return { handedOff: true, recon };
-};
-
 const tickPendingPayment = async (
 	io: ConversationIO,
 	row: Payment,
@@ -347,18 +302,15 @@ const tickPendingPayment = async (
 		return { action: reminderAction, done: false, nextInSeconds: nextSec };
 	}
 
-	const { handedOff, recon } = await maybeHandoffUnmatched(io, row);
-	const action = handedOff ? "handoff" : "wait";
 	log({
-		action,
+		action: "wait",
 		claimed: row.claimed ? 1 : 0,
 		event: "payment",
 		payment_number: row.paymentNumber,
-		recon,
 		status: live.status,
 		thread: io.thread,
 	});
-	return { action, done: false, nextInSeconds: nextSec };
+	return { action: "wait", done: false, nextInSeconds: nextSec };
 };
 
 export const paymentTick = async (
@@ -370,7 +322,7 @@ export const paymentTick = async (
 	if (
 		!parsed.success ||
 		row === undefined ||
-		row.accountNumber === MESSENGER_BANK_TRANSFER.accountNumber ||
+		row.accountNumber === bankTransfer.accountNumber ||
 		io.store.outboxHas(`pay_${paymentNumber}:paid`)
 	) {
 		log({
@@ -419,10 +371,6 @@ export const paymentTick = async (
 
 	return tickPendingPayment(io, row, live, now);
 };
-
-// Covers Mom's 5k vs 7k delivery fee delta while still rejecting partial deposits
-// and missing/unreadable amounts.
-export const PAYMENT_AMOUNT_TOLERANCE = 5000;
 
 export const amountMatchesOrder = (
 	observedAmount: number | null | undefined,
@@ -684,8 +632,8 @@ export const deliverOrderPaymentPrompt = async (
 	}
 	await io.sendPart(force ? `${key}:${now}` : key, {
 		message: formatBankDue({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			delivered: true,
 			items: fallback.items,
 			phone: fallback.phone,
@@ -807,8 +755,8 @@ export const sendBankDetails = async (
 	}
 	await io.sendPart(`${key}:bank`, {
 		message: formatBankDue({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			delivered,
 			includePrompt: false,
 			items: row.items,
@@ -911,8 +859,8 @@ const handleDbOrderDetails = async (
 	}
 	await io.sendPart(`${turnId}:db_bank`, {
 		message: formatBankDue({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			delivered: false,
 			items: action.items,
 			phone: action.phone,
@@ -934,8 +882,8 @@ const handleCatalogDetails = async (
 	const phone = action.phone ?? io.store.checkout().phone;
 	await io.sendPart(`${turnId}:cat_bank`, {
 		message: formatBankDue({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			delivered: false,
 			items: action.items,
 			phone,
