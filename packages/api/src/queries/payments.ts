@@ -24,6 +24,9 @@ import type { paymentProvider, paymentStatus } from "~/lib/utils";
 import { isVoidOrderStatus, VOID_ORDER_STATUSES } from "~/routers/admin/order-transition";
 
 type PaymentProviderType = (typeof paymentProvider)[number];
+
+// A Khan SMS can land a few minutes before the payment row it pays.
+const HAND_CONFIRM_CREDIT_SKEW_MS = 10 * 60_000;
 type PaymentStatusType = (typeof paymentStatus)[number];
 
 // Accept either a live db() handle or a transaction tx so the canonical
@@ -373,7 +376,11 @@ export const paymentQueries = {
 				// stock so concurrent admin cancel/refund/delete cannot race with payment
 				// confirmation and void/deleted orders never deduct stock or book sales.
 				const [paymentRow] = await tx
-					.select({ id: PaymentsTable.id, orderId: PaymentsTable.orderId })
+					.select({
+						createdAt: PaymentsTable.createdAt,
+						id: PaymentsTable.id,
+						orderId: PaymentsTable.orderId,
+					})
 					.from(PaymentsTable)
 					.where(
 						and(eq(PaymentsTable.paymentNumber, paymentNumber), isNull(PaymentsTable.deletedAt)),
@@ -383,6 +390,7 @@ export const paymentQueries = {
 				}
 				const [order] = await tx
 					.select({
+						customerPhone: OrdersTable.customerPhone,
 						deletedAt: OrdersTable.deletedAt,
 						id: OrdersTable.id,
 						status: OrdersTable.status,
@@ -413,6 +421,26 @@ export const paymentQueries = {
 					if (claimed.length !== khanCreditIds.length) {
 						throw new KhanCreditAlreadyUsedError();
 					}
+				} else if (provider === "transfer") {
+					// A hand confirm can't say which credits paid it. Claim every
+					// unmatched credit since the payment that names its phone or
+					// number, so none of them can count toward a later order.
+					await tx
+						.update(KhanBankCreditsTable)
+						.set({ paymentNumber })
+						.where(
+							and(
+								isNull(KhanBankCreditsTable.paymentNumber),
+								gte(
+									KhanBankCreditsTable.createdAt,
+									new Date(paymentRow.createdAt.getTime() - HAND_CONFIRM_CREDIT_SKEW_MS),
+								),
+								or(
+									sql`${KhanBankCreditsTable.reference} ~ ${`(^|[^0-9])${order.customerPhone}([^0-9]|$)`}`,
+									sql`upper(${KhanBankCreditsTable.reference}) like ${`%${paymentNumber}%`}`,
+								),
+							),
+						);
 				}
 				const [claimedPayment] = await tx
 					.update(PaymentsTable)
@@ -509,7 +537,7 @@ export const paymentQueries = {
 		// Returns the new row id, or null when the fingerprint is already stored.
 		async getKhanCreditByFingerprint(fingerprint: string) {
 			const [row] = await db()
-				.select({ paymentNumber: KhanBankCreditsTable.paymentNumber })
+				.select({ id: KhanBankCreditsTable.id, paymentNumber: KhanBankCreditsTable.paymentNumber })
 				.from(KhanBankCreditsTable)
 				.where(eq(KhanBankCreditsTable.fingerprint, fingerprint));
 			return row ?? null;

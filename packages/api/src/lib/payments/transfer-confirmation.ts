@@ -17,7 +17,8 @@ import { paymentQueries } from "~/queries/payments";
 // are all enforced here so they cannot be skipped or duplicated by a caller.
 //
 // `khanCreditIds` is only passed by the Khan SMS path: the credits it names
-// are claimed for this payment in the same transaction as the confirm.
+// are claimed for this payment in the same transaction as the confirm. Other
+// transfer confirms claim the unmatched credits that name the payment.
 //
 // LBL-5: the cache purge lives here (lib), NOT in packages/api/src/queries.
 // The query layer returns a plain boolean; this boundary derives the affected
