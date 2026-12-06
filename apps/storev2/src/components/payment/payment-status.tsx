@@ -1,21 +1,15 @@
-import { useQuery } from "@tanstack/solid-query";
 import type { PaymentProviderType, PaymentStatusType } from "@vit/shared/types";
-import { createMemo, Match, Switch } from "solid-js";
+import { Match, Switch } from "solid-js";
 import { buttonVariants } from "@/components/ui/button";
 import { paymentUrl } from "@/lib/payment-url";
-import { queryClient } from "@/lib/query";
-import { api } from "@/lib/trpc";
 import { usePaymentStatus } from "@/lib/use-payment-status";
 import { cn } from "@/lib/utils";
 import {
 	CheckCircleIcon as IconCheck,
 	CloseCircleIcon as IconClose,
 	RefreshIcon as IconRefresh,
-	ShieldCheckIcon as IconShieldCheck,
 	ClockCircleIcon as IconTime,
 } from "@solar-icons/solid/bold";
-
-const MANUAL_REVIEW_STATUSES = new Set(["timeout", "ambiguous", "auth_required", "failed"]);
 
 const PaymentStatus = (props: {
 	payment: {
@@ -45,32 +39,6 @@ const PaymentStatus = (props: {
 			status: props.payment.status,
 		};
 
-	const canReconcile = createMemo(() => {
-		const current = currentData();
-		return (
-			current.provider === "transfer" && current.status !== "success" && current.status !== "failed"
-		);
-	});
-
-	const reconciliationQuery = useQuery(
-		() => ({
-			enabled: canReconcile(),
-			queryFn: () =>
-				api.payment.getTransferReconciliationStatus.query({
-					checkoutToken: checkoutToken(),
-					paymentNumber: paymentNumber(),
-				}),
-			queryKey: ["transfer-reconciliation", paymentNumber()],
-			refetchInterval: 5000,
-		}),
-		() => queryClient,
-	);
-
-	const needsManualReview = () => {
-		const status = reconciliationQuery.data?.status;
-		return status !== undefined && MANUAL_REVIEW_STATUSES.has(status);
-	};
-
 	return (
 		<Switch>
 			<Match when={currentData()?.status === "success"}>
@@ -83,24 +51,6 @@ const PaymentStatus = (props: {
 					</h1>
 					<p class="text-muted-foreground text-lg">
 						Танд баярлалаа. Таны захиалга хүлээн авагдлаа.
-					</p>
-				</div>
-			</Match>
-			<Match
-				when={
-					(currentData()?.status === "pending" ||
-						currentData()?.status === "customer_claimed_paid") &&
-					needsManualReview()
-				}
-			>
-				<div class="mb-12 text-center">
-					<div class="bg-info text-info-foreground shadow-soft-lg mb-6 inline-flex size-20 items-center justify-center rounded-full">
-						<IconShieldCheck aria-hidden="true" class="h-10 w-10" />
-					</div>
-					<h2 class="font-display text-foreground mb-3 text-2xl">Төлбөрийг гараар шалгаж байна</h2>
-					<p class="text-muted-foreground mx-auto max-w-md text-lg">
-						Санаа зовох хэрэггүй — бид таны шилжүүлгийг гараар шалгаж, удахгүй баталгаажуулна.
-						Танаас өөр юу ч хийх шаардлагагүй.
 					</p>
 				</div>
 			</Match>

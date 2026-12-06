@@ -162,7 +162,6 @@ export type LogEvent =
 				| "expired"
 				| "failed"
 				| "gone"
-				| "handoff"
 				| "ops_nudged"
 				| "paid_send_failed"
 				| "paid_sent"
@@ -174,11 +173,17 @@ export type LogEvent =
 			error?: { message: string; name: string };
 			event: "payment";
 			payment_number: string;
-			recon?: string;
 			status?: string;
 			thread: string;
 	  }
 	| { event: "recover"; rows: number; thread: string }
+	| {
+			error?: { message: string; name: string };
+			event: "khan_sms";
+			notified?: boolean;
+			order_number?: string;
+			status: string;
+	  }
 	| {
 			attempts: number;
 			conversation: string;

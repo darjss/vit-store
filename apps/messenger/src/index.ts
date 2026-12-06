@@ -3,6 +3,7 @@ import * as v from "valibot";
 import type { Admin } from "./admin/admin";
 import { telegramUpdateSchema } from "./admin/telegram";
 import { handleCourierRoute } from "./courier";
+import { khanSmsWebhook } from "./khan-sms";
 import type { Env } from "./env";
 import { errorFields, logError } from "./log";
 
@@ -108,15 +109,23 @@ const adminBridge = async (request: Request, env: Env, url: URL): Promise<Respon
 	return new Response("not found", { status: 404 });
 };
 
+const zernioWebhook = async (request: Request, env: Env): Promise<Response> => {
+	const ingress = await getAgentByName(env.Ingress, "default");
+	return ingress.fetch(request);
+};
+
+const webhookRoutes = new Map([
+	["/khan-sms", khanSmsWebhook],
+	["/telegram/webhook", telegramWebhook],
+	["/zernio/webhook", zernioWebhook],
+]);
+
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
-		if (request.method === "POST" && url.pathname === "/zernio/webhook") {
-			const ingress = await getAgentByName(env.Ingress, "default");
-			return ingress.fetch(request);
-		}
-		if (request.method === "POST" && url.pathname === "/telegram/webhook") {
-			return telegramWebhook(request, env);
+		const webhook = request.method === "POST" ? webhookRoutes.get(url.pathname) : undefined;
+		if (webhook !== undefined) {
+			return webhook(request, env);
 		}
 		if (request.method === "GET" && url.pathname === "/health") {
 			return Response.json({ ok: true, worker: "vit-store-messenger" });
