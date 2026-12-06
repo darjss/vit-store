@@ -6,20 +6,18 @@ import {
 	sendDetailedOrderNotification,
 } from "~/lib/integrations/admin-notifications";
 import { trackPaymentConfirmedServerSide } from "~/lib/integrations/posthog";
-import { KhaanTransactionAlreadyConsumedError } from "~/lib/payments/consumed-transaction";
+import { KhanCreditAlreadyUsedError } from "~/lib/payments/khan-credit";
 import { paymentQueries } from "~/queries/payments";
 
 // Canonical confirm + notify + analytics + cache-purge boundary (F2).
 //
-// Every payment confirm path — DO auto-reconciliation, messenger postback,
-// admin manual transfer confirm, qpay checkout, qpay webhook — calls this.
-// The consumed-Khaan-transaction ledger, customer notification, analytics,
-// and storefront cache purge are all enforced here so they cannot be skipped
-// or duplicated by a caller.
+// Every payment confirm path — Khan credit SMS, messenger postback, admin
+// manual transfer confirm, qpay checkout, qpay webhook — calls this. The Khan
+// credit claim, customer notification, analytics, and storefront cache purge
+// are all enforced here so they cannot be skipped or duplicated by a caller.
 //
-// `provider` is generalized (transfer | qpay); the consumed-Khaan ledger only
-// applies to transfer (qpay has no bank-transaction fingerprints), so
-// `consumedKhaanTransactions` is only passed by transfer callers.
+// `khanCreditIds` is only passed by the Khan SMS path: the credits it names
+// are claimed for this payment in the same transaction as the confirm.
 //
 // LBL-5: the cache purge lives here (lib), NOT in packages/api/src/queries.
 // The query layer returns a plain boolean; this boundary derives the affected
@@ -29,7 +27,7 @@ import { paymentQueries } from "~/queries/payments";
 
 export type ConfirmPaymentSource =
 	| "admin"
-	| "auto_reconciliation"
+	| "khan_sms"
 	| "messenger"
 	| "qpay_checkout"
 	| "qpay_webhook";
@@ -37,7 +35,7 @@ export type ConfirmPaymentSource =
 export type ConfirmPaymentProvider = "transfer" | "qpay";
 
 type ConfirmPaymentInput = {
-	consumedKhaanTransactions?: Array<{ fingerprint: string }>;
+	khanCreditIds?: Array<number>;
 	paymentNumber: string;
 	provider: ConfirmPaymentProvider;
 	source: ConfirmPaymentSource;
@@ -47,7 +45,7 @@ export type ConfirmPaymentResult =
 	| { confirmed: true; orderNumber?: string }
 	| {
 			confirmed: false;
-			reason: "already_confirmed_or_not_pending" | "khaan_transaction_already_consumed";
+			reason: "already_confirmed_or_not_pending" | "khan_credit_already_used";
 	  };
 
 /**
@@ -65,7 +63,7 @@ export async function trackAdminConfirmedPayment(paymentNumber: string) {
 }
 
 export async function confirmPaymentAndNotify({
-	consumedKhaanTransactions,
+	khanCreditIds,
 	paymentNumber,
 	provider,
 	source,
@@ -73,24 +71,10 @@ export async function confirmPaymentAndNotify({
 	const q = paymentQueries.store;
 	let confirmed: boolean;
 	try {
-		confirmed = await q.confirmPaymentAndApplyStock(
-			paymentNumber,
-			provider,
-			consumedKhaanTransactions,
-		);
+		confirmed = await q.confirmPaymentAndApplyStock(paymentNumber, provider, khanCreditIds);
 	} catch (error) {
-		if (error instanceof KhaanTransactionAlreadyConsumedError) {
-			// Do NOT surface the fingerprint hash to any caller/UI. The hash is
-			// logged server-side only; the result carries a clean reason so the
-			// admin/manual-review path can present "bank transaction already
-			// used by another order" without leaking the fingerprint (F1).
-			console.error(
-				`[khaan] ${source} confirm ABORTED — bank transaction already consumed (paymentNumber=${paymentNumber}); routing to manual review`,
-			);
-			return {
-				confirmed: false,
-				reason: "khaan_transaction_already_consumed",
-			};
+		if (error instanceof KhanCreditAlreadyUsedError) {
+			return { confirmed: false, reason: "khan_credit_already_used" };
 		}
 		throw error;
 	}

@@ -4,7 +4,7 @@ Guidance for both bots (customer Facebook Messenger + Telegram admin bot), `Orde
 
 ## Architecture & boundaries
 
-- **Runtime (ADR 0012, plan 029):** Cloudflare Workers + Agents SDK Durable Objects (`Ingress`, `Conversation`, `Admin`, `OrderBridge`) + `PaymentWatch` Workflow. Customer Messenger runs through Chat SDK with `@zernio/chat-sdk-adapter`; Telegram admin runs through `POST /telegram/webhook` + `Admin` DO.
+- **Runtime (ADR 0012, plan 029):** Cloudflare Workers + Agents SDK Durable Objects (`Ingress`, `Conversation`, `Admin`, `OrderBridge`) + `PaymentWatch` Workflow. Customer Messenger runs through Chat SDK with `@zernio/chat-sdk-adapter`; Telegram admin runs through `POST /telegram/webhook` + `Admin` DO. `POST /khan-sms` takes the Khan credit SMS the admin's iPhone forwards (ADR 0013, secret `KHAN_SMS_SECRET`).
 - **Admission (`src/admit.ts`):** owns the Zernio boundary before Chat SDK sees events (signature check, configured Facebook accounts, 3-minute stale filter). Verify Zernio payload shapes against its OpenAPI spec or Zernio MCP `docs_search` before editing.
 - **Code-owned money & fixed copy:** taps, orders, and payments run as code paths (`src/conversation*.ts`, `src/bridge/drafts.ts`). The model never computes totals or creates orders directly. Customer-facing fixed text lives in `src/copy.ts` and is owner-approved — ask before rewording.
 - **Idempotent sends:** every outbound send goes through `sendPart` with a deterministic `<turnId>:<part>` key backed by the `outbox` table.

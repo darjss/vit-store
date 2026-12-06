@@ -141,9 +141,6 @@ const storeRoute = async (request: Request, url: URL, procedure: string): Promis
 			status: paymentNumber !== undefined && paid.has(paymentNumber) ? "success" : "pending",
 		});
 	}
-	if (request.method === "GET" && procedure === "payment.getTransferReconciliationStatus") {
-		return ok({ status: "polling" });
-	}
 	if (request.method === "POST") {
 		const handler = mutations.get(procedure);
 		if (handler === undefined) {

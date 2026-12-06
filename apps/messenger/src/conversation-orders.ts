@@ -1,8 +1,11 @@
+import { bankTransfer } from "@vit/shared/constants";
+import { getAgentByName } from "agents";
+
 import { isCountrysideAddress, normalizePhone, PHONE_RE } from "./cart";
 import type { ConversationIO } from "./conversation-io";
 import { PAYMENT_DEADLINE_MS } from "./conversation-payments";
 import type { Payment } from "./conversation-store";
-import { cardTitle, MESSENGER_BANK_TRANSFER, mnt } from "./copy";
+import { cardTitle, mnt } from "./copy";
 import { log } from "./log";
 import type { DispatchableOrder } from "./ops";
 import { botClient, storeClient, withTimeout } from "./store";
@@ -228,8 +231,8 @@ const handleSwapItems = async (
 	io.store.saveDelivery({});
 	const nextRevision = io.store.checkout().revision;
 	io.store.upsertPayment({
-		accountName: MESSENGER_BANK_TRANSFER.accountName,
-		accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+		accountName: bankTransfer.accountName,
+		accountNumber: bankTransfer.accountNumber,
 		checkoutToken: newOrder.checkoutToken,
 		countryside,
 		createdAt: now,

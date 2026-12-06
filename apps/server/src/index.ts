@@ -20,8 +20,6 @@ import paymentRoutes from "./routes/payments";
 import uploadRoutes from "./routes/uploads";
 import webhookRoutes from "./routes/webhooks";
 
-export { TransferReconciliationObject } from "./durable-objects/transfer-reconciliation-object";
-
 const DEFAULT_CORS_ORIGINS = ["http://localhost:5173", "https://admin.vitstore.dev"];
 
 function scheduledJobFailure(job: string, result: PromiseSettledResult<unknown>) {

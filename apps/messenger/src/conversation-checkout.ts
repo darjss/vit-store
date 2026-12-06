@@ -1,4 +1,5 @@
 import { isOutOfUbZuslanAddress, type ZoneResolutionWire } from "@vit/shared";
+import { bankTransfer } from "@vit/shared/constants";
 import { getAgentByName } from "agents";
 import type { Admin } from "./admin/admin";
 import {
@@ -25,7 +26,6 @@ import {
 	ERROR,
 	formatItemSelected,
 	formatOrderCreated,
-	MESSENGER_BANK_TRANSFER,
 	mnt,
 	NEEDS_ADDRESS,
 	NEEDS_APT,
@@ -213,8 +213,8 @@ const sendOrderCreated = async (
 ): Promise<void> => {
 	await io.sendPart(key, {
 		message: formatOrderCreated({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			countryside: row.countryside,
 			items: items?.map((l) => ({ name: l.name, price: l.price, qty: l.qty })) ?? row.items,
 			orderNumber: row.orderNumber,
@@ -285,8 +285,8 @@ const createOrder = async (
 		}
 		const now = Date.now();
 		const row = io.store.upsertPayment({
-			accountName: MESSENGER_BANK_TRANSFER.accountName,
-			accountNumber: MESSENGER_BANK_TRANSFER.accountNumber,
+			accountName: bankTransfer.accountName,
+			accountNumber: bankTransfer.accountNumber,
 			checkoutToken: res.checkoutToken,
 			countryside: checkout.countryside,
 			createdAt: now,

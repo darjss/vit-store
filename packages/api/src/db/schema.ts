@@ -408,17 +408,23 @@ export const PaymentNotificationAttemptsTable = createTable(
 	],
 );
 
-export const KhaanConsumedTransactionsTable = createTable(
-	"khaan_consumed_transaction",
+// One row per Khan credit SMS that names a phone or payment number in its Utga.
+// The unique fingerprint absorbs duplicate SMS, and paymentNumber is set once
+// when the credit pays a payment, so one transfer never pays two orders.
+export const KhanBankCreditsTable = createTable(
+	"khan_bank_credit",
 	{
-		confirmedAt: timestamp("confirmed_at").defaultNow().notNull(),
+		amount: integer("amount").notNull(),
+		createdAt: timestamp("created_at").defaultNow().notNull(),
 		fingerprint: varchar("fingerprint", { length: 64 }).notNull(),
 		id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-		paymentNumber: varchar("payment_number", { length: 10 }).notNull(),
+		paymentNumber: varchar("payment_number", { length: 10 }),
+		reference: text("reference").notNull(),
 	},
 	(table) => [
-		uniqueIndex("khaan_consumed_fingerprint_unique_idx").on(table.fingerprint),
-		index("khaan_consumed_payment_number_idx").on(table.paymentNumber),
+		uniqueIndex("khan_bank_credit_fingerprint_unique_idx").on(table.fingerprint),
+		index("khan_bank_credit_payment_number_idx").on(table.paymentNumber),
+		index("khan_bank_credit_created_at_idx").on(table.createdAt),
 	],
 );
 
