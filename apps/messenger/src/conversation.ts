@@ -3,7 +3,7 @@ import { Agent, getAgentByName } from "agents";
 import * as v from "valibot";
 
 import { zernioMessageEventSchema } from "./admit";
-import { isAffirmativeConfirm, listingKey, parseTransferDonePayload } from "./cart";
+import { isAffirmativeConfirm, listingKey, parseTransferDonePayload, phonesInText } from "./cart";
 import {
 	HUMAN_IDLE_RESET_MS,
 	transition,
@@ -30,7 +30,11 @@ import {
 	type AttachmentItem,
 	type InboundItem,
 } from "./conversation-helpers";
-import { createConversationIO, type ConversationIO } from "./conversation-io";
+import {
+	createConversationIO,
+	type ConversationIO,
+	type HandoffAlertOptions,
+} from "./conversation-io";
 import { executeModifyOrder } from "./conversation-orders";
 import {
 	claimTransfer,
@@ -43,10 +47,11 @@ import {
 	type PaymentTickResult,
 } from "./conversation-payments";
 import { ConversationStore, type InboxRow, type TurnOutcome } from "./conversation-store";
-import { formatExternalBankDetails, HANDOFF, IMAGE_UNREADABLE, STOREPAY_LINK } from "./copy";
+import { formatExternalBankDetails, HANDOFF, IMAGE_UNREADABLE, mnt, STOREPAY_LINK } from "./copy";
 import type { Env } from "./env";
 import { errorFields, log, logError, turnFailedLog, turnLog } from "./log";
 import { createModel, modelName, providerOptions } from "./model";
+import type { FetchedPhoto } from "./photos";
 import { stateNote, systemPrompt } from "./prompt";
 import { renderTurn } from "./render";
 import { botClient, storeClient, withTimeout } from "./store";
@@ -161,8 +166,8 @@ export class Conversation extends Agent<Env> {
 		this.ioCache ??= createConversationIO({
 			adProducts: () => this.adProducts(),
 			env: this.env,
-			handoffToAdmin: (reason, sendKey, extraLines) =>
-				this.handoffToAdmin(reason, sendKey, extraLines),
+			handoffToAdmin: (reason, sendKey, extraLines, alertOpts) =>
+				this.handoffToAdmin(reason, sendKey, extraLines, alertOpts),
 			recordOrderThread: (orderNumber, phone) => {
 				const threadId = this.name ?? "";
 				if (!threadId) {
@@ -652,8 +657,15 @@ export class Conversation extends Agent<Env> {
 			.filter(
 				(a) => a.type === "image" && a.url !== undefined && a.url !== null && a.url.length > 0,
 			);
-		const { firstPhotoUrl, hadPhotos, persistedUserMessage, photoCount, text, userMessage } =
-			await buildUserMessages(this.env, effectiveItems);
+		const {
+			firstPhoto,
+			firstPhotoUrl,
+			hadPhotos,
+			persistedUserMessage,
+			photoCount,
+			text,
+			userMessage,
+		} = await buildUserMessages(this.env, effectiveItems);
 
 		if (text.length === 0 && hadPhotos && photoCount === 0) {
 			this.store.deleteMeta("pending_attachments");
@@ -678,6 +690,7 @@ export class Conversation extends Agent<Env> {
 		);
 		await this.completeModelTurn({
 			attempt,
+			firstPhoto,
 			firstPhotoUrl,
 			inputs: items.length,
 			persistedUserMessage,
@@ -750,6 +763,7 @@ export class Conversation extends Agent<Env> {
 
 	private async completeModelTurn(opts: {
 		attempt: number;
+		firstPhoto: FetchedPhoto | undefined;
 		firstPhotoUrl: string | undefined;
 		inputs: number;
 		persistedUserMessage: ModelMessage;
@@ -764,6 +778,7 @@ export class Conversation extends Agent<Env> {
 	}): Promise<void> {
 		const {
 			attempt,
+			firstPhoto,
 			firstPhotoUrl,
 			inputs,
 			persistedUserMessage,
@@ -796,6 +811,7 @@ export class Conversation extends Agent<Env> {
 			handoffNote: handoff?.note,
 			handoffReason: handoff?.reason,
 			paymentAction,
+			receiptPhoto: firstPhoto,
 			receiptUrl: firstPhotoUrl,
 			reply,
 			superseded,
@@ -925,13 +941,22 @@ export class Conversation extends Agent<Env> {
 		handoffNote?: string;
 		handoffReason: string | undefined;
 		paymentAction: PaymentAction | undefined;
+		receiptPhoto?: FetchedPhoto;
 		receiptUrl?: string;
 		reply: ReplyResult | undefined;
 		superseded: boolean;
 		turnId: string;
 	}): Promise<string> {
-		const { handoffNote, handoffReason, paymentAction, receiptUrl, reply, superseded, turnId } =
-			opts;
+		const {
+			handoffNote,
+			handoffReason,
+			paymentAction,
+			receiptPhoto,
+			receiptUrl,
+			reply,
+			superseded,
+			turnId,
+		} = opts;
 		const io = this.io();
 		if (superseded) {
 			return "superseded";
@@ -945,7 +970,7 @@ export class Conversation extends Agent<Env> {
 		}
 		if (paymentAction !== undefined) {
 			this.store.clearLastOutbound();
-			return dispatchPaymentAction(io, turnId, paymentAction, receiptUrl);
+			return dispatchPaymentAction(io, turnId, paymentAction, receiptUrl, receiptPhoto);
 		}
 		if (reply?.action !== "confirm" && this.isRecentDuplicateReply(reply)) {
 			return "duplicate_suppressed";
@@ -1006,6 +1031,7 @@ export class Conversation extends Agent<Env> {
 		reason: string,
 		alertKey: string,
 		extraLines?: Array<string>,
+		opts?: HandoffAlertOptions,
 	): Promise<{
 		alert: "already_sent" | "failed" | "not_configured" | "sent";
 		alertStatus?: number;
@@ -1014,8 +1040,11 @@ export class Conversation extends Agent<Env> {
 			return { alert: "already_sent" };
 		}
 		const result = await sendTelegramAlert(this.env, {
+			buttons: opts?.buttons,
 			customerName: this.store.getMeta("customer_name"),
 			extraLines,
+			photo: opts?.photo,
+			photoUrl: opts?.photoUrl,
 			reason,
 			recentTexts: this.store.recentCustomerTexts(10),
 			threadId: this.name ?? "",
@@ -1037,6 +1066,7 @@ export class Conversation extends Agent<Env> {
 		reason: string,
 		sendKey: string,
 		extraLines?: Array<string>,
+		opts?: HandoffAlertOptions,
 	): Promise<void> {
 		this.store.clearLastOutbound();
 		await this.io().sendPart(sendKey, { message: HANDOFF });
@@ -1044,6 +1074,7 @@ export class Conversation extends Agent<Env> {
 			reason,
 			`${sendKey}:alert`,
 			extraLines,
+			opts,
 		);
 		const now = Date.now();
 		const summary = extraLines?.[0] ?? this.store.recentCustomerTexts(1)[0] ?? "";
@@ -1097,18 +1128,28 @@ export class Conversation extends Agent<Env> {
 		if (payload === undefined) {
 			return false;
 		}
+		const recentTexts = this.store.recentCustomerTexts(6);
+		const latest = this.store.latestPayment();
+		const phone =
+			latest?.phone ??
+			this.store.checkout().phone ??
+			recentTexts.flatMap((t) => phonesInText(t))[0];
 		const extraLines: Array<string> = [];
+		if (latest !== undefined && latest.status === "pending") {
+			extraLines.push(`Захиалга: №${latest.orderNumber} · ${mnt(latest.total)}`);
+		}
+		if (phone) {
+			extraLines.push(`Утас: ${phone}`);
+		}
 		if (payload.text) {
 			extraLines.push(`Шинэ мессеж: ${payload.text.slice(0, 300)}`);
-		}
-		if (payload.photoUrl) {
-			extraLines.push(`Зураг: ${payload.photoUrl}`);
 		}
 		const res = await sendTelegramAlert(this.env, {
 			customerName: this.store.getMeta("customer_name"),
 			extraLines,
+			photoUrl: payload.photoUrl,
 			reason,
-			recentTexts: this.store.recentCustomerTexts(6),
+			recentTexts,
 			threadId: this.name ?? "",
 		}).catch(() => undefined);
 		if (res?.ok) {
