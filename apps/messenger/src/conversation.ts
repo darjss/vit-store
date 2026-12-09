@@ -314,6 +314,39 @@ export class Conversation extends Agent<Env> {
 		return { control: next, resumed: true };
 	}
 
+	async adminSendReply(input: { resumeBot?: boolean; text: string }) {
+		const message = input.text.trim();
+		if (message.length === 0) {
+			return { ok: false as const, reason: "empty_message" as const };
+		}
+		const now = Date.now();
+		if (!this.store.within23h(now)) {
+			return { ok: false as const, reason: "outside_23h" as const };
+		}
+		const key = `tg_reply:${now}`;
+		await this.io().sendPart(key, { message });
+		this.store.appendHumanReply(key, message, now);
+		const current = this.store.controlState(now);
+		const event =
+			input.resumeBot === true
+				? ({ kind: "admin_return_to_bot" } as const)
+				: ({ at: now, kind: "human_replied" } as const);
+		const { effects, next } = transition(current, event, now);
+		this.store.setControlState(next);
+		this.applyIngressEffects(effects);
+		this.clearHandoffInIngress();
+		if (current.state !== next.state) {
+			log({
+				event: "control_transition",
+				from: current.state,
+				reason: input.resumeBot === true ? "admin_reply_resume" : "admin_reply",
+				thread: this.name ?? "",
+				to: next.state,
+			});
+		}
+		return { control: next, ok: true as const };
+	}
+
 	async notifyOrderDelivered(input: {
 		fallback?: {
 			items: Array<{ name: string; price: number; qty: number }>;
