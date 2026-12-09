@@ -1,22 +1,15 @@
 ---
 import Layout from "@/layouts/Layout.astro";
-import { PhoneIcon as IconPhone, LetterIcon as IconMail, MapPointIcon as IconMapPin, AltArrowRightIcon as IconArrowRight } from "@solar-icons/solid/linear";
+import { LetterIcon as IconMail, MapPointIcon as IconMapPin, AltArrowRightIcon as IconArrowRight } from "@solar-icons/solid/linear";
+import { facebookPageUrl } from "@vit/shared/constants";
 import { FacebookIcon as IconFacebook, InstagramIcon as IconInstagram } from "@/components/brand-icons";
 
 export const prerender = true;
 
 const title = "Бидэнтэй холбогдох";
-const description = "Amerik Vitamin - бидэнтэй холбогдох мэдээлэл. Утас, и-мэйл, сошиал медиа.";
+const description = "Amerik Vitamin - бидэнтэй холбогдох мэдээлэл. Facebook, и-мэйл, сошиал медиа.";
 
 const contactMethods = [
-  {
-    desc: "Даваа-Баасан 10:00-18:00",
-    href: "tel:+97699993950",
-    icon: IconPhone,
-    label: "Утас",
-    value: "9999-3950",
-    wash: "bg-wash-peach",
-  },
   {
     desc: "24/7 хариу өгнө",
     href: "mailto:info@amerikvitamin.mn",
@@ -38,7 +31,7 @@ const contactMethods = [
 const socials = [
   {
     handle: "Amerik Vitamin",
-    href: "https://www.facebook.com/profile.php?id=100057596651892",
+    href: facebookPageUrl,
     icon: IconFacebook,
     label: "Facebook",
     wash: "bg-wash-lilac",

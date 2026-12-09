@@ -6,7 +6,7 @@ import {
 	Wallet2Icon as IconWallet,
 } from "@solar-icons/solid/linear";
 import { useMutation, useQuery } from "@tanstack/solid-query";
-import { BANK_TRANSFER_ENABLED, supportPhone } from "@vit/shared/constants";
+import { BANK_TRANSFER_ENABLED, facebookPageUrl } from "@vit/shared/constants";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { buttonVariants } from "@/components/ui/button";
 import { WorkingStatus } from "@/components/ui/working-status";
@@ -540,11 +540,13 @@ const QpayPaymentPanel = (props: QpayPaymentPanelProps) => {
 							Төлбөр хийгдэхгүй байвал{" "}
 							<a
 								class="text-foreground font-medium underline underline-offset-2"
-								href={supportPhone.href}
+								href={facebookPageUrl}
+								rel="noopener noreferrer"
+								target="_blank"
 							>
-								{supportPhone.display}
+								Facebook хуудсаар
 							</a>{" "}
-							дугаарт холбогдоно уу
+							бичээрэй
 						</p>
 					</div>
 				</Show>
