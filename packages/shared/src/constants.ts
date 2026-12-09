@@ -21,11 +21,8 @@ export const orderSource = ["web", "messenger", "admin"] as const;
  */
 export const BANK_TRANSFER_ENABLED = true;
 
-/** Customer support phone: tel: href and its display form. */
-export const supportPhone = {
-	display: "9999-3950",
-	href: "tel:+97699993950",
-} as const;
+/** The shop's Facebook page. Customer support runs through its Messenger inbox; the site shows no phone number. */
+export const facebookPageUrl = "https://www.facebook.com/profile.php?id=100057596651892";
 
 export const deliveryProvider = ["tu-delivery", "self", "avidaa", "pick-up"] as const;
 
