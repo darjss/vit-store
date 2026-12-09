@@ -3,7 +3,6 @@ import type { Rpc } from "@cloudflare/workers-types";
 import alchemy from "alchemy";
 import {
 	Ai,
-	DurableObjectNamespace,
 	EmailSender,
 	Hyperdrive,
 	Images,
@@ -15,21 +14,12 @@ import {
 } from "alchemy/cloudflare";
 import { CloudflareStateStore } from "alchemy/state";
 import { createServerAlchemyEnv } from "../../env";
-import type { TransferReconciliationState } from "../../packages/api/src/lib/payments/transfer-reconciliation-status";
 
 // Exported (not private) so the `server` Worker export can name the type of
 // its STOREFRONT WorkerRef binding; a private interface here trips declaration
 // emit in check-types.
 export interface StorefrontCacheRpc extends Rpc.WorkerEntrypointBranded {
 	purgeCache(tags: Array<string>): Promise<void>;
-}
-
-// Exported for the same declaration-emit reason as StorefrontCacheRpc. Naming the RPC surface
-// here types `env.KHAAN_TRANSFER_RECONCILER.getByName()` without deep instantiation.
-export interface TransferReconciliationRpc extends Rpc.DurableObjectBranded {
-	collectMatchingKhaanFingerprints(paymentNumber: string): Promise<Array<string> | null>;
-	getStatus(): Promise<TransferReconciliationState | null>;
-	start(input: { paymentNumber: string }): Promise<TransferReconciliationState | null>;
 }
 
 const app = await alchemy("server", {
@@ -67,14 +57,6 @@ const images = Images({
 		remote: true,
 	},
 });
-
-const transferReconciliation = DurableObjectNamespace<TransferReconciliationRpc>(
-	"transfer-reconciliation",
-	{
-		className: "TransferReconciliationObject",
-		sqlite: true,
-	},
-);
 
 // The PS_5 database has 25 connections and every Hyperdrive on it counts against them:
 // prod 12, amerik-vitamin 5, about 3 for PlanetScale's own processes, the rest for agent_ro.
@@ -119,7 +101,6 @@ export const server = await Worker("api", {
 	bindings: {
 		AI: Ai<Pick<AiModels, "@cf/moonshotai/kimi-k2.6">>(),
 		DB: hyperdriveDB,
-		KHAAN_TRANSFER_RECONCILER: transferReconciliation,
 		RATE_LIMITER: rateLimit,
 		STOREFRONT: WorkerRef<StorefrontCacheRpc>({
 			service: `storev2-front-${stage}`,
@@ -128,6 +109,10 @@ export const server = await Worker("api", {
 		...(storePublicUrl ? { STORE_PUBLIC_URL: storePublicUrl } : {}),
 		CORS_ORIGIN: env.CORS_ORIGIN,
 		DASH_URL: env.DASH_URL,
+		DELIVERY_API_URL: env.DELIVERY_API_URL,
+		DELIVERY_PASSWORD: env.DELIVERY_PASSWORD,
+		DELIVERY_SENDERID: env.DELIVERY_SENDERID,
+		DELIVERY_USERNAME: env.DELIVERY_USERNAME,
 		DOMAIN: env.DOMAIN,
 		EMAIL: email,
 		FIRECRAWL_API_KEY: env.FIRECRAWL_API_KEY,
@@ -135,12 +120,13 @@ export const server = await Worker("api", {
 		GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID,
 		GOOGLE_CLIENT_SECRET: env.GOOGLE_CLIENT_SECRET,
 		images,
-		KHAAN_DEVICE_ID: env.KHAAN_DEVICE_ID,
-		KHAAN_PASSWORD: env.KHAAN_PASSWORD,
-		KHAAN_USERNAME: env.KHAAN_USERNAME,
 		MESSENGER_ACCESS_TOKEN: env.MESSENGER_ACCESS_TOKEN,
 		MESSENGER_VERIFY_TOKEN: env.MESSENGER_VERIFY_TOKEN,
 		OPENCODE_GO_API_KEY: env.OPENCODE_GO_API_KEY,
+		POSTHOG_HOST: env.POSTHOG_HOST,
+		POSTHOG_PERSONAL_API_KEY: env.POSTHOG_API_KEY,
+		POSTHOG_PROJECT_API_KEY: env.POSTHOG_PROJECT_API_KEY,
+		POSTHOG_PROJECT_ID: env.POSTHOG_PROJECT_ID,
 		QPAY_CALLBACK_URL: env.QPAY_CALLBACK_URL ?? env.GOOGLE_CALLBACK_URL,
 		QPAY_PASSWORD: env.QPAY_PASSWORD,
 		QPAY_URL: env.QPAY_URL,
@@ -153,18 +139,6 @@ export const server = await Worker("api", {
 		UPSTASH_SEARCH_URL: env.UPSTASH_SEARCH_URL,
 		vitStoreKV: kv,
 		WESEND_API_KEY: alchemy.secret(env.WESEND_API_KEY),
-		...(env.KHAAN_USER_AGENT ? { KHAAN_USER_AGENT: env.KHAAN_USER_AGENT } : {}),
-		DELIVERY_API_URL: env.DELIVERY_API_URL,
-		DELIVERY_PASSWORD: env.DELIVERY_PASSWORD,
-		DELIVERY_SENDERID: env.DELIVERY_SENDERID,
-		DELIVERY_USERNAME: env.DELIVERY_USERNAME,
-		KHAAN_ACCOUNT_NAME: env.KHAAN_ACCOUNT_NAME,
-		KHAAN_ACCOUNT_NUMBER: env.KHAAN_ACCOUNT_NUMBER,
-		KHAAN_BRANCH_CODE: env.KHAAN_BRANCH_CODE,
-		POSTHOG_HOST: env.POSTHOG_HOST,
-		POSTHOG_PERSONAL_API_KEY: env.POSTHOG_API_KEY,
-		POSTHOG_PROJECT_API_KEY: env.POSTHOG_PROJECT_API_KEY,
-		POSTHOG_PROJECT_ID: env.POSTHOG_PROJECT_ID,
 		...(env.ADMIN_BOT_TOKEN ? { ADMIN_BOT_TOKEN: env.ADMIN_BOT_TOKEN } : {}),
 		...(env.TELEGRAM_ADMIN_BOT_TOKEN && env.TELEGRAM_ADMIN_CHAT_ID
 			? {
