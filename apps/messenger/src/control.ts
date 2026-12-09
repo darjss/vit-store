@@ -2,6 +2,7 @@ import * as v from "valibot";
 
 export const HUMAN_IDLE_RESET_MS = 12 * 60 * 60_000;
 export const HANDOFF_FOLLOWUP_THROTTLE_MS = 15 * 60_000;
+export const URGENT_FOLLOWUP_DEBOUNCE_MS = 2 * 60_000;
 export const HUMAN_URGENT_SILENCE_MS = 30 * 60_000;
 
 export const PAYMENT_URGENT_RE =
@@ -159,7 +160,10 @@ const transitionHumanRequiredMessage = (
 		return { effects: [], next: current };
 	}
 	const urgent = isUrgentCustomerMessage(hasPhoto, text);
-	const due = urgent || now - current.lastAlertAt >= HANDOFF_FOLLOWUP_THROTTLE_MS;
+	const sinceLastAlert = now - current.lastAlertAt;
+	const due =
+		(urgent && sinceLastAlert >= URGENT_FOLLOWUP_DEBOUNCE_MS) ||
+		sinceLastAlert >= HANDOFF_FOLLOWUP_THROTTLE_MS;
 	if (!due) {
 		return { effects: [], next: current };
 	}

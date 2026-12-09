@@ -111,33 +111,37 @@ export async function confirmPaymentAndNotify({
 	const stockedProductIds = paymentInfo.order.orderDetails.map((detail) => detail.product.id);
 	await purgeCatalogCacheGlobal(stockedProductIds);
 
-	const notificationPayload: DetailedOrderNotificationInput = {
-		address: paymentInfo.order.address,
-		customerPhone: paymentInfo.order.customerPhone,
-		notes: paymentInfo.order.notes,
-		orderNumber: paymentInfo.order.orderNumber,
-		paymentNumber,
-		products: paymentInfo.order.orderDetails.map((detail) => ({
-			imageUrl: detail.product.images[0]?.url,
-			name: detail.product.name,
-			price: detail.product.price,
-			quantity: detail.quantity,
-		})),
-		provider,
-		total: paymentInfo.order.total,
-	};
+	// Messenger bot orders already notify Telegram via apps/messenger and
+	// auto-dispatch product cards to the packer; skip the duplicate server alert.
+	if (paymentInfo.order.source !== "messenger") {
+		const notificationPayload: DetailedOrderNotificationInput = {
+			address: paymentInfo.order.address,
+			customerPhone: paymentInfo.order.customerPhone,
+			notes: paymentInfo.order.notes,
+			orderNumber: paymentInfo.order.orderNumber,
+			paymentNumber,
+			products: paymentInfo.order.orderDetails.map((detail) => ({
+				imageUrl: detail.product.images[0]?.url,
+				name: detail.product.name,
+				price: detail.product.price,
+				quantity: detail.quantity,
+			})),
+			provider,
+			total: paymentInfo.order.total,
+		};
 
-	try {
-		await sendDetailedOrderNotification(notificationPayload);
-	} catch (notificationError) {
 		try {
-			await persistMessengerNotificationFailure({
-				error: parseCaught(notificationError),
-				payload: notificationPayload,
-				paymentNumber,
-			});
-		} catch {
-			// Payment confirmation has already succeeded; notification storage must not roll it back.
+			await sendDetailedOrderNotification(notificationPayload);
+		} catch (notificationError) {
+			try {
+				await persistMessengerNotificationFailure({
+					error: parseCaught(notificationError),
+					payload: notificationPayload,
+					paymentNumber,
+				});
+			} catch {
+				// Payment confirmation has already succeeded; notification storage must not roll it back.
+			}
 		}
 	}
 
