@@ -10,6 +10,11 @@ import { serializeCodemodeJson } from "./codemode-boundary";
 import { buildChatOrderImageExtractTool, buildPurchaseImageExtractTool } from "./extract-tools";
 import { loadInboundImage } from "./inbound";
 import { adminAssistantInstructions } from "./instructions";
+import {
+	buildHandoffsCommandReply,
+	buildMessengerAdminTools,
+	buildUnpaidCommandReply,
+} from "./messenger-tools";
 import { buildAdminQueryTool } from "./query-tool";
 import { createAdminBotClient } from "./admin-bot-client";
 import { loadSkillTool, skillsIndex } from "./skills";
@@ -117,15 +122,62 @@ export class Admin extends Agent<Env> {
 			return true;
 		}
 		const rawText = message.text?.trim() ?? "";
-		if ((message.photo?.length ?? 0) === 0 && /^\/(today|status|тайлан)$/i.test(rawText)) {
-			await this.sendDailySummary(message.chat.id, updateId);
+		if (
+			(message.photo?.length ?? 0) === 0 &&
+			(await this.handleSlashCommand(message.chat.id, rawText, updateId))
+		) {
 			return true;
 		}
 		return this.dispatchMessage(message, updateId);
 	}
 
+	private async handleSlashCommand(
+		chatId: number,
+		rawText: string,
+		updateId: number,
+	): Promise<boolean> {
+		if (/^\/(today|status|тайлан)$/i.test(rawText)) {
+			await this.sendDailySummary(chatId, updateId);
+			return true;
+		}
+		if (/^\/(handoffs|хариу)$/i.test(rawText)) {
+			void this.sql`INSERT OR IGNORE INTO seen (update_id) VALUES (${updateId})`;
+			const api = adminApi(this.env);
+			if (api !== undefined) {
+				const reply = await buildHandoffsCommandReply(this.env);
+				await api.sendMessage(chatId, reply.text, {
+					link_preview_options: { is_disabled: true },
+					reply_markup: reply.buttons ? { inline_keyboard: reply.buttons } : undefined,
+				});
+			}
+			return true;
+		}
+		if (/^\/(unpaid|төлбөр)$/i.test(rawText)) {
+			void this.sql`INSERT OR IGNORE INTO seen (update_id) VALUES (${updateId})`;
+			const api = adminApi(this.env);
+			if (api !== undefined) {
+				const reply = await buildUnpaidCommandReply(this.env);
+				await api.sendMessage(chatId, reply.text, {
+					link_preview_options: { is_disabled: true },
+					reply_markup: reply.buttons ? { inline_keyboard: reply.buttons } : undefined,
+				});
+			}
+			return true;
+		}
+		return false;
+	}
+
+	private extractMessageText(message: TelegramMessage): string {
+		const baseText = message.text?.trim() ?? message.caption?.trim() ?? "";
+		const replyQuote =
+			message.reply_to_message?.text?.trim() ?? message.reply_to_message?.caption?.trim() ?? "";
+		return replyQuote.length > 0 && baseText.length > 0
+			? `[Хариулсан мэдэгдэл]\n${replyQuote.slice(0, 600)}\n\n${baseText}`
+			: baseText;
+	}
+
 	private async dispatchMessage(message: TelegramMessage, updateId: number): Promise<boolean> {
-		const text = message.text?.trim() ?? message.caption?.trim() ?? "";
+		const text = this.extractMessageText(message);
 		const hasPhoto = (message.photo?.length ?? 0) > 0;
 		if (text === "" && !hasPhoto) {
 			return false;
@@ -326,6 +378,7 @@ export class Admin extends Agent<Env> {
 		const env = this.env;
 		const storeApiUrl = env.STORE_API_URL ?? "http://localhost:3000";
 		const tools: ToolSet = {
+			...buildMessengerAdminTools(env),
 			load_skill: loadSkillTool(),
 			post_telegram_message: postTelegramMessageTool(env, chatId, posted),
 		};
