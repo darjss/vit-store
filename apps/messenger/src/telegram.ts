@@ -5,15 +5,21 @@ export type TelegramInlineButton = { callback_data: string; text: string };
 
 type TelegramSendBody = {
 	chat_id: string;
+	disable_notification?: boolean;
 	link_preview_options: { is_disabled: boolean };
 	reply_markup?: { inline_keyboard: Array<Array<TelegramInlineButton>> };
 	text: string;
 };
 
+type SendToAdminsOpts = {
+	inlineKeyboard?: Array<Array<TelegramInlineButton>>;
+	silent?: boolean;
+};
+
 const sendToAdmins = async (
 	env: Env,
 	text: string,
-	inlineKeyboard?: Array<Array<TelegramInlineButton>>,
+	opts: SendToAdminsOpts = {},
 ): Promise<{ ok: boolean; status?: number }> => {
 	const token = env.TELEGRAM_ADMIN_BOT_TOKEN;
 	const chatIds = (env.TELEGRAM_ADMIN_CHAT_ID ?? "")
@@ -31,8 +37,11 @@ const sendToAdmins = async (
 				link_preview_options: { is_disabled: true },
 				text,
 			};
-			if (inlineKeyboard !== undefined) {
-				body.reply_markup = { inline_keyboard: inlineKeyboard };
+			if (opts.silent === true) {
+				body.disable_notification = true;
+			}
+			if (opts.inlineKeyboard !== undefined) {
+				body.reply_markup = { inline_keyboard: opts.inlineKeyboard };
 			}
 			const response = await fetch(`${base}/bot${encodeURIComponent(token)}/sendMessage`, {
 				body: JSON.stringify(body),
@@ -71,7 +80,9 @@ export const sendTelegramOpsNote = async (
 	env: Env,
 	text: string,
 	inlineKeyboard?: Array<Array<TelegramInlineButton>>,
-): Promise<{ ok: boolean; status?: number }> => sendToAdmins(env, text, inlineKeyboard);
+	opts?: { silent?: boolean },
+): Promise<{ ok: boolean; status?: number }> =>
+	sendToAdmins(env, text, { inlineKeyboard, silent: opts?.silent });
 
 // One-shot admin alert to every chat in TELEGRAM_ADMIN_CHAT_ID.
 export const sendTelegramAlert = async (
@@ -82,6 +93,7 @@ export const sendTelegramAlert = async (
 		includeResumeButton?: boolean;
 		reason: string;
 		recentTexts: Array<string>;
+		silent?: boolean;
 		tag?: "handoff" | "payment";
 		threadId: string;
 	},
@@ -105,7 +117,10 @@ export const sendTelegramAlert = async (
 		callbackData !== undefined
 			? [[{ callback_data: callbackData, text: RESUME_BUTTON_TEXT }]]
 			: undefined;
-	return sendToAdmins(env, lines.join("\n"), buttons);
+	return sendToAdmins(env, lines.join("\n"), {
+		inlineKeyboard: buttons,
+		silent: input.silent,
+	});
 };
 
 // Ops nudge when a delivered/unpaid order is past Meta's 23h messaging window:

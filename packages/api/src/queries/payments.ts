@@ -532,6 +532,7 @@ export const paymentQueries = {
 							id: true,
 							notes: true,
 							orderNumber: true,
+							source: true,
 							status: true,
 							total: true,
 						},

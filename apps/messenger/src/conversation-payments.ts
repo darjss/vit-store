@@ -124,7 +124,9 @@ const notifyMomPaidOnce = async (io: ConversationIO, row: Payment): Promise<void
 		...(name ? [`👤 ${name}`] : []),
 		`№${row.orderNumber} · ${Math.round(row.total).toLocaleString("en-US")}₮ · Утас: ${row.phone}`,
 	];
-	const res = await sendTelegramOpsNote(io.env, lines.join("\n")).catch(() => undefined);
+	const res = await sendTelegramOpsNote(io.env, lines.join("\n"), undefined, {
+		silent: true,
+	}).catch(() => undefined);
 	if (res?.ok) {
 		io.store.markOutbox(key);
 	}
@@ -503,13 +505,10 @@ const handleAlreadyPaidClaim = async (
 		message: sameTurnReceipt ? RECEIPT_ACK : ALREADY_PAID,
 	});
 	if (receipt !== undefined && !io.store.outboxHas(`${key}:claim_alert`)) {
-		await sendExternalPaymentAlert(
-			io,
-			`${key}:claim_alert`,
-			"receipt_auto_confirmed",
-			alertLines,
-			true,
-		);
+		await sendExternalPaymentAlert(io, `${key}:claim_alert`, "receipt_auto_confirmed", alertLines, {
+			required: true,
+			silent: true,
+		});
 	}
 	io.tapLog("transfer_done", "already_paid", row.paymentNumber);
 	return false;
@@ -573,7 +572,7 @@ export const claimTransfer = async (
 		`${key}:claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "transfer_claim",
 		alertLines,
-		true,
+		{ required: true, silent: confirmed },
 	);
 	const action = confirmed ? "receipt_confirmed" : "claimed";
 	io.tapLog("transfer_done", action, paymentNumber);
@@ -834,7 +833,7 @@ const sendExternalPaymentAlert = async (
 	alertKey: string,
 	reason: string,
 	extraLines: Array<string>,
-	required = false,
+	opts: { required?: boolean; silent?: boolean } = {},
 ): Promise<void> => {
 	if (io.store.outboxHas(alertKey)) {
 		return;
@@ -844,6 +843,7 @@ const sendExternalPaymentAlert = async (
 		extraLines,
 		reason,
 		recentTexts: io.store.recentCustomerTexts(6),
+		silent: opts.silent,
 		tag: "payment",
 		threadId: io.thread,
 	}).catch(() => undefined);
@@ -851,7 +851,7 @@ const sendExternalPaymentAlert = async (
 		io.store.markOutbox(alertKey);
 		return;
 	}
-	if (required) {
+	if (opts.required) {
 		throw new Error(`Telegram payment alert failed (${reason})`);
 	}
 };
@@ -885,7 +885,7 @@ const handleExternalClaim = async (
 		`${turnId}:ext_claim_alert`,
 		confirmed ? "receipt_auto_confirmed" : "external_transfer_claim",
 		buildClaimAlertLines({ ...opts, phone }),
-		true,
+		{ required: true, silent: confirmed },
 	);
 	if (confirmed && opts.paymentNumber !== undefined) {
 		log({
@@ -943,12 +943,6 @@ const handleCatalogDetails = async (
 		}),
 	});
 	markBankSent(io);
-	const summary = action.items.map((i) => `${i.name} ×${i.qty}`).join(", ");
-	await sendExternalPaymentAlert(io, `${turnId}:cat_bank_alert`, "catalog_payment_quoted", [
-		`Бараа: ${summary}`,
-		`Нийт (каталогиор): ${mnt(action.total)}`,
-		...(phone ? [`Утас: ${phone}`] : []),
-	]);
 	return "payment_catalog_details";
 };
 
@@ -961,12 +955,6 @@ const handleExternalDetails = async (
 	await io.sendPart(`${turnId}:ext_bank`, {
 		message: formatExternalBankDetails(resolvedPhone),
 	});
-	await sendExternalPaymentAlert(
-		io,
-		`${turnId}:ext_bank_alert`,
-		"external_payment_details",
-		resolvedPhone ? [`Утас: ${resolvedPhone}`] : [],
-	);
 	return "payment_external_details";
 };
 

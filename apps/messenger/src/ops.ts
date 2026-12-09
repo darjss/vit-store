@@ -18,7 +18,6 @@ const SEEDED_SEQ_BY_DATE = new Map<string, number>([["2026-11-27", 6]]);
 
 const UB_OFFSET_MS = 8 * 60 * 60_000;
 const DIGEST_SLOTS: Array<{ hour: number; minute: number; slot: string }> = [
-	{ hour: 11, minute: 30, slot: "11:30" },
 	{ hour: 17, minute: 0, slot: "17:00" },
 	{ hour: 22, minute: 0, slot: "22:00" },
 ];
@@ -250,6 +249,8 @@ const REASON_LABELS = new Map<string, string>([
 	["order_not_in_bot", "Өмнө нь админд өгсөн захиалга шалгах"],
 	["payment_ambiguous", "Олон төлбөр давхцсан"],
 	["payment_total_unknown", "Захиалгын нийт дүнг баталгаажуулах"],
+	["payment_unmatched", "Төлбөр таарсангүй (шалгах)"],
+	["receipt_auto_confirmed", "Баримтаар баталгаажлаа"],
 	["storepay_insist", "StorePay хүссэн (линк илгээсэн)"],
 	["transfer_claim", "Шилжүүлсэн гэж мэдэгдлээ"],
 	["wrong_item", "Буруу бараа ирсэн"],
