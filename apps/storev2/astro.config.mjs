@@ -66,6 +66,10 @@ export default defineConfig({
 	prefetch: {
 		strategy: "hover",
 	},
+	// The Black Friday page (11.14 – 11.30) is gone; old posts still link to it.
+	redirects: {
+		"/black-friday": "/products",
+	},
 
 	site: "https://amerikvitamin.mn",
 	trailingSlash: "ignore",

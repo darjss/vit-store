@@ -16,7 +16,7 @@ import {
 	or,
 	sql,
 } from "drizzle-orm";
-import { type ProductPresetFilter, SALE_CAMPAIGN } from "@vit/shared/domain/product";
+import type { ProductPresetFilter } from "@vit/shared/domain/product";
 import { db } from "~/db/client";
 import { ProductImagesTable, ProductsTable } from "~/db/schema";
 import { searchProducts } from "~/lib/product-search/client";
@@ -58,8 +58,6 @@ import {
 
 const inStockRankExpr = sql`(${ProductsTable.stock} > 0)`;
 const inStockFirst = desc(inStockRankExpr);
-const onSale = gt(ProductsTable.compareAtPrice, ProductsTable.price);
-const campaignOrder: ReadonlyArray<number> = SALE_CAMPAIGN.productIds;
 
 type StorefrontProductFilters = {
 	brandId?: number;
@@ -132,9 +130,6 @@ const buildStorefrontProductConditions = ({
 	}
 	if (listType === "featured") {
 		conditions.push(eq(ProductsTable.isFeatured, true));
-	}
-	if (listType === "sale") {
-		conditions.push(onSale);
 	}
 	return conditions;
 };
@@ -471,21 +466,6 @@ export const storeQueries = {
 			),
 			with: recommendableProductWith,
 		});
-	},
-
-	/** Every product on sale, campaign products first in campaign order. */
-	async getSaleProducts() {
-		const products = await db().query.ProductsTable.findMany({
-			columns: storefrontCardColumns,
-			orderBy: [inStockFirst, desc(ProductsTable.stock)],
-			where: and(onSale, buildActiveProductConditions(false)),
-			with: storefrontCardRelations,
-		});
-		const rank = (id: number) => {
-			const index = campaignOrder.indexOf(id);
-			return index === -1 ? campaignOrder.length : index;
-		};
-		return products.toSorted((a, b) => rank(a.id) - rank(b.id));
 	},
 
 	async searchByName(searchTerm: string, limit = 8) {

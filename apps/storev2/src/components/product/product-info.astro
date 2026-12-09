@@ -1,7 +1,6 @@
 ---
-import { LOW_STOCK_THRESHOLD, productSale, SALE_CAMPAIGN } from "@vit/shared/domain/product";
+import { LOW_STOCK_THRESHOLD, productSale } from "@vit/shared/domain/product";
 import ProductQuantitySelector from "@/components/product/product-add-to-cart";
-import CampaignClock from "@/components/sale/campaign-clock.astro";
 import { formatCurrency } from "@/lib/utils";
 import { CashOutIcon as IconRefund, ShieldCheckIcon as IconShield, DeliveryIcon as IconTruck } from "@solar-icons/solid/linear";
 import { CheckCircleIcon as IconCheck } from "@solar-icons/solid/bold";
@@ -26,8 +25,6 @@ interface Props {
 const { primaryImage, product } = Astro.props;
 const isInStock = product.status === "active" && product.stock > 0;
 const sale = productSale(product);
-const campaignIds: ReadonlyArray<number> = SALE_CAMPAIGN.productIds;
-const inCampaign = sale !== null && campaignIds.includes(product.id);
 ---
 
 <div class="space-y-4 sm:space-y-5">
@@ -66,15 +63,6 @@ const inCampaign = sale !== null && campaignIds.includes(product.id);
 	</div>
 
 	<div class="overflow-hidden rounded-2xl border border-border bg-card shadow-soft">
-		{inCampaign && (
-			<div
-				class="flex items-center justify-between gap-3 bg-secondary px-4 py-2 text-xs font-semibold text-secondary-foreground sm:px-6"
-				data-campaign-live
-			>
-				<b class="font-display text-primary">{SALE_CAMPAIGN.name}</b>
-				<span>Дуусахад <CampaignClock variant="inline" /></span>
-			</div>
-		)}
 		<div class="space-y-4 p-4 sm:p-6">
 			<div class="flex items-end justify-between gap-3">
 				<div>
