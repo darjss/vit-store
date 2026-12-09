@@ -1,5 +1,7 @@
 ---
+import { facebookPageUrl } from "@vit/shared/constants";
 import { lookup } from "@vit/shared/lookup";
+import { FacebookIcon as IconFacebook } from "@/components/brand-icons";
 import PaymentStatus from "@/components/payment/payment-status";
 import { env } from "cloudflare:workers";
 import Layout from "@/layouts/Layout.astro";
@@ -208,11 +210,13 @@ const statusBadgeClasses = {
                 <p class="mb-6 text-muted-foreground text-sm">Хэрэв таны захиалгатай холбоотой асуулт байвал бидэнтэй холбогдоорой.</p>
                 <div class="flex flex-col justify-center gap-3 sm:flex-row">
                     <a
-                        href="tel:+97699993950"
+                        href={facebookPageUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         class="inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-border bg-card px-6 py-2.5 font-semibold text-foreground text-sm shadow-soft-sm transition-[transform,box-shadow,background-color] duration-150 ease-out hover:bg-muted hover:shadow-soft active:scale-[0.97]"
                     >
-                        <IconPhone class="h-4 w-4" />
-                        Утсаар залгах
+                        <IconFacebook class="h-4 w-4" />
+                        Facebook-ээр бичих
                     </a>
                     <a
                         href="mailto:info@amerikvitamin.mn"

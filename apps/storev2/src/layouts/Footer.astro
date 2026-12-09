@@ -1,17 +1,12 @@
 ---
 import { PhoneIcon as IconPhone, LetterIcon as IconMail, ClockCircleIcon as IconClock, MapPointIcon as IconMapPin, DeliveryIcon as IconTruck, QuestionCircleIcon as IconQuestion, ShieldCheckIcon as IconShield, BillListIcon as IconFile, MinimalisticMagnifierIcon as IconSearch, CloseCircleIcon as IconClose, AltArrowDownIcon as IconChevronDown } from "@solar-icons/solid/linear";
+import { facebookPageUrl } from "@vit/shared/constants";
 import BrandMark from "@/components/BrandMark.astro";
 import { FacebookIcon as IconFacebook, InstagramIcon as IconInstagram } from "@/components/brand-icons";
 
 const currentYear = new Date().getFullYear();
 
 const contactInfo = [
-  {
-    href: "tel:+97699993950",
-    icon: IconPhone,
-    label: "Утас",
-    value: "9999-3950",
-  },
   {
     href: "mailto:info@amerikvitamin.mn",
     icon: IconMail,
@@ -54,7 +49,7 @@ const legalLinks = [
 
 const socials = [
   {
-    href: "https://www.facebook.com/profile.php?id=100057596651892",
+    href: facebookPageUrl,
     icon: IconFacebook,
     label: "Facebook",
   },

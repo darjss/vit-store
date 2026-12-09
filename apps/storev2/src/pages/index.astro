@@ -7,7 +7,9 @@ import { toProductImageUrl } from "@/lib/image";
 import { api } from "@/lib/trpc";
 import type { ProductForHome } from "@/lib/types";
 import { formatCurrency } from "@/lib/utils";
-import { DeliveryIcon as IconTruck, ShieldCheckIcon as IconShield, PhoneIcon as IconPhone } from "@solar-icons/solid/linear";
+import { DeliveryIcon as IconTruck, ShieldCheckIcon as IconShield } from "@solar-icons/solid/linear";
+import { facebookPageUrl } from "@vit/shared/constants";
+import { FacebookIcon as IconFacebook } from "@/components/brand-icons";
 
 export const prerender = true;
 
@@ -218,13 +220,13 @@ const brandRow: Array<BrandRow> = brands.slice(0, 10);
           <p class="text-[13px] font-medium text-secondary-foreground/70">АНУ-аас албан ёсоор оруулж ирдэг</p>
         </div>
       </div>
-      <a href="tel:+97699993950" class="flex items-center gap-3">
+      <a href={facebookPageUrl} target="_blank" rel="noopener noreferrer" class="flex items-center gap-3">
         <span class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-secondary-foreground/10">
-          <IconPhone class="h-5 w-5" aria-hidden="true" />
+          <IconFacebook class="h-5 w-5" aria-hidden="true" />
         </span>
         <div class="min-w-0">
           <p class="text-sm font-bold leading-snug">Тусламж хэрэгтэй юу?</p>
-          <p class="text-[13px] font-medium text-secondary-foreground/70">9999-3950 · Даваа-Баасан 10:00-18:00</p>
+          <p class="text-[13px] font-medium text-secondary-foreground/70">Facebook хуудсаар бичээрэй</p>
         </div>
       </a>
     </div>
