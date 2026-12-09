@@ -6,8 +6,14 @@ import {
 } from "@vit/api/lib/integrations/admin-notifications/telegram-callback-data";
 import type { Env } from "../env";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
+import { createAdminBotClient } from "./admin-bot-client";
 import { shipAllPaidPendingOrders } from "./ship-paid-orders";
-import { adminApi, isAdminUser, type TelegramCallbackQuery } from "./telegram";
+import {
+	adminApi,
+	isAdminUser,
+	type TelegramCallbackQuery,
+	type TelegramMessage,
+} from "./telegram";
 import { withTelegramTyping } from "./telegram-typing";
 
 export const TELEGRAM_CALLBACK = TELEGRAM_CALLBACK_ACTIONS;
@@ -128,6 +134,56 @@ const handleConfirmCallback = async (
 };
 
 const RESUME_CONFIRM_LINE = "✅ Bot руу буцаалаа";
+const TELEGRAM_CAPTION_MAX = 1024;
+
+const appendStatusLine = (original: string, statusLine: string, maxLen?: number): string => {
+	const next = original.includes(statusLine) ? original : `${original}\n\n${statusLine}`;
+	return maxLen !== undefined && next.length > maxLen
+		? `${next.slice(0, maxLen - statusLine.length - 3)}…\n\n${statusLine}`
+		: next;
+};
+
+const appendStatusAndClearButtons = async (
+	api: Api,
+	message: TelegramMessage,
+	statusLine: string,
+	fallbackText: string,
+): Promise<void> => {
+	const chatId = message.chat.id;
+	const messageId = message.message_id;
+	const hasPhoto = (message.photo?.length ?? 0) > 0;
+	if (hasPhoto) {
+		const original = message.caption?.trim() ?? "";
+		const caption = original
+			? appendStatusLine(original, statusLine, TELEGRAM_CAPTION_MAX)
+			: statusLine;
+		await api
+			.editMessageCaption(chatId, messageId, {
+				caption,
+				reply_markup: { inline_keyboard: [] },
+			})
+			.catch(async () => {
+				await clearInlineButtons(api, chatId, messageId).catch(() => {});
+				await api.sendMessage(chatId, fallbackText);
+			});
+		return;
+	}
+	const originalText = message.text?.trim();
+	if (originalText && originalText.length > 0) {
+		await api
+			.editMessageText(chatId, messageId, appendStatusLine(originalText, statusLine), {
+				link_preview_options: { is_disabled: true },
+				reply_markup: { inline_keyboard: [] },
+			})
+			.catch(async () => {
+				await clearInlineButtons(api, chatId, messageId).catch(() => {});
+				await api.sendMessage(chatId, fallbackText);
+			});
+		return;
+	}
+	await clearInlineButtons(api, chatId, messageId).catch(() => {});
+	await api.sendMessage(chatId, fallbackText);
+};
 
 const handleResumeCallback = async (
 	env: Env,
@@ -140,7 +196,6 @@ const handleResumeCallback = async (
 		return;
 	}
 	const chatId = message.chat.id;
-	const messageId = message.message_id;
 	const ingress = await getAgentByName(env.Ingress, "default");
 	const resolved = await ingress.resolveThread(threadKey);
 	if (resolved.threadId === undefined) {
@@ -152,26 +207,91 @@ const handleResumeCallback = async (
 	await conversation.adminResume();
 	await ingress.clearHandoff(resolved.threadId);
 	await api.answerCallbackQuery(query.id, { text: RESUME_CONFIRM_LINE });
-
-	const originalText = message.text?.trim();
 	const who = resolved.customerName ? ` — ${resolved.customerName}` : "";
-	if (originalText && originalText.length > 0) {
-		const updatedText = originalText.includes(RESUME_CONFIRM_LINE)
-			? originalText
-			: `${originalText}\n\n${RESUME_CONFIRM_LINE}`;
-		await api
-			.editMessageText(chatId, messageId, updatedText, {
-				link_preview_options: { is_disabled: true },
-				reply_markup: { inline_keyboard: [] },
-			})
-			.catch(async () => {
-				await clearInlineButtons(api, chatId, messageId).catch(() => {});
-				await api.sendMessage(chatId, `${RESUME_CONFIRM_LINE}${who}`);
-			});
+	await appendStatusAndClearButtons(
+		api,
+		message,
+		RESUME_CONFIRM_LINE,
+		`${RESUME_CONFIRM_LINE}${who}`,
+	);
+};
+
+const notifyOrderConfirmedInMessenger = async (env: Env, orderNumber: string): Promise<void> => {
+	const ingress = await getAgentByName(env.Ingress, "default").catch(() => undefined);
+	if (ingress === undefined) {
 		return;
 	}
-	await clearInlineButtons(api, chatId, messageId).catch(() => {});
-	await api.sendMessage(chatId, `${RESUME_CONFIRM_LINE}${who}`);
+	await ingress.dispatchOrderByNumber(orderNumber).catch(() => {});
+	const threadId = await ingress.resolveOrderThread(orderNumber).catch(() => undefined);
+	if (threadId !== undefined) {
+		const conversation = await getAgentByName(env.Conversation, threadId);
+		await conversation.notifyOrderPaid({ orderNumber }).catch(() => {});
+	}
+};
+
+const applyPaymentDecision = async (
+	env: Env,
+	client: ReturnType<typeof createAdminBotClient>,
+	action: "no" | "ok",
+	paymentNumber: string,
+	orderNumber?: string,
+): Promise<string> => {
+	if (action === "ok") {
+		await client.payment.confirmTransferPayment.mutate({ paymentNumber });
+		if (orderNumber) {
+			await notifyOrderConfirmedInMessenger(env, orderNumber);
+		}
+		return "✅ Төлбөр баталгаажлаа";
+	}
+	await client.payment.rejectTransferPayment.mutate({ paymentNumber });
+	return "❌ Төлбөр татгалзлаа";
+};
+
+const handlePaymentCallback = async (
+	env: Env,
+	deps: CallbackDeps,
+	api: Api,
+	query: TelegramCallbackQuery,
+	action: "no" | "ok",
+	payload: string,
+): Promise<void> => {
+	const message = query.message;
+	if (message === undefined) {
+		return;
+	}
+	const [paymentNumber, orderNumber] = payload.split(":");
+	const storeApiUrl = env.STORE_API_URL?.trim();
+	const botToken = env.ADMIN_BOT_TOKEN?.trim();
+	if (!paymentNumber || !storeApiUrl || !botToken) {
+		await api.answerCallbackQuery(query.id, {
+			text: "Төлбөр баталгаажуулах тохиргоо дутуу байна.",
+		});
+		return;
+	}
+	if (!deps.claimOnce(`pay:${action}:${paymentNumber}`)) {
+		await api.answerCallbackQuery(query.id, { text: "Аль хэдийн гүйцэтгэсэн." });
+		return;
+	}
+	await api.answerCallbackQuery(query.id, {
+		text: action === "ok" ? "Баталгаажуулж байна…" : "Татгалзаж байна…",
+	});
+	const client = createAdminBotClient(storeApiUrl, botToken);
+	const label = orderNumber ? `№${orderNumber}` : paymentNumber;
+	try {
+		const status = await applyPaymentDecision(env, client, action, paymentNumber, orderNumber);
+		await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		if (action === "ok" && detail.includes("already confirmed")) {
+			const status = "✅ Аль хэдийн баталгаажсан";
+			await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
+			return;
+		}
+		await api.sendMessage(
+			message.chat.id,
+			`⚠️ Төлбөр шинэчлэхэд алдаа гарлаа (${label}): ${detail}`,
+		);
+	}
 };
 
 const handleOpsCallback = async (
@@ -211,16 +331,35 @@ const handleOpsCallback = async (
 	return false;
 };
 
+const dispatchDirectCallback = async (
+	env: Env,
+	deps: CallbackDeps,
+	api: Api,
+	query: TelegramCallbackQuery,
+	data: string,
+): Promise<boolean> => {
+	if (data.startsWith("resume:")) {
+		await handleResumeCallback(env, api, query, data.slice("resume:".length).trim());
+		return true;
+	}
+	if (data.startsWith("pay_ok:")) {
+		await handlePaymentCallback(env, deps, api, query, "ok", data.slice("pay_ok:".length).trim());
+		return true;
+	}
+	if (data.startsWith("pay_no:")) {
+		await handlePaymentCallback(env, deps, api, query, "no", data.slice("pay_no:".length).trim());
+		return true;
+	}
+	return false;
+};
+
 export const handleTelegramCallback = async (
 	env: Env,
 	deps: CallbackDeps,
 	query: TelegramCallbackQuery,
 	updateId: number,
 ): Promise<void> => {
-	if (query.message === undefined) {
-		return;
-	}
-	if (!isAdminUser(query.from.id, env)) {
+	if (query.message === undefined || !isAdminUser(query.from.id, env)) {
 		return;
 	}
 	const api = adminApi(env);
@@ -229,8 +368,7 @@ export const handleTelegramCallback = async (
 	}
 
 	const data = query.data?.trim() ?? "";
-	if (data.startsWith("resume:")) {
-		await handleResumeCallback(env, api, query, data.slice("resume:".length).trim());
+	if (await dispatchDirectCallback(env, deps, api, query, data)) {
 		return;
 	}
 	const previewAction = parseTelegramCallbackData(data).action;
