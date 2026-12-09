@@ -1,14 +1,11 @@
-import { SALE_CAMPAIGN } from "./sale";
-
 /** Preset product lists, shared by the storefront URL `filter` param and the API `listType`. */
-export const PRODUCT_PRESET_FILTERS = ["featured", "recent", "sale"] as const;
+export const PRODUCT_PRESET_FILTERS = ["featured", "recent"] as const;
 
 export type ProductPresetFilter = (typeof PRODUCT_PRESET_FILTERS)[number];
 
 export const productPresetFilterLabels = {
 	featured: "Онцлох",
 	recent: "Шинэ ирсэн",
-	sale: SALE_CAMPAIGN.name,
 } as const satisfies Record<ProductPresetFilter, string>;
 
 export const productSortOptions = [

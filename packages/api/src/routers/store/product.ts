@@ -304,16 +304,14 @@ export const product = router({
 	getProductsForHome: publicProcedure.query(async ({ ctx }) => {
 		try {
 			const q = productQueries.store;
-			const [featuredProducts, newProducts, saleProducts] = await Promise.all([
+			const [featuredProducts, newProducts] = await Promise.all([
 				q.getFeaturedProducts(),
 				q.getNewProducts(),
-				q.getSaleProducts(),
 			]);
 			markCacheable(ctx, CACHE_POLICY.homeFeed, [PRODUCTS_TAG]);
 			return {
 				featuredProducts: featuredProducts.map(projectStorefrontCard),
 				newProducts: newProducts.map(projectStorefrontCard),
-				saleProducts: saleProducts.map(projectStorefrontCard),
 			};
 		} catch (error) {
 			throw new TRPCError({

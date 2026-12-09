@@ -1,7 +1,6 @@
 ---
 import HomeProductCard from "@/components/product/home-product-card.astro";
 import ContinueUnpaidCheckout from "@/components/payment/continue-unpaid-checkout";
-import SaleBanner from "@/components/sale/sale-banner.astro";
 import MobileSearchBar from "@/components/search/mobile-search-bar";
 import Layout from "@/layouts/Layout.astro";
 import { toProductImageUrl } from "@/lib/image";
@@ -28,7 +27,7 @@ type BrandRow = {
 };
 
 const products = await api.product.getProductsForHome.query();
-const { featuredProducts, newProducts, saleProducts } = products;
+const { featuredProducts, newProducts } = products;
 const brands = await api.brand.getAllBrandsWithStock.query();
 const allCategories = await api.category.getAllCategories.query();
 
@@ -68,8 +67,6 @@ const brandRow: Array<BrandRow> = brands.slice(0, 10);
   <div class="md:hidden border-b border-border bg-background px-4 py-3">
     <MobileSearchBar client:idle />
   </div>
-
-  <SaleBanner products={saleProducts} />
 
   <!-- ==================== 1. HERO ==================== -->
   <section class="bg-hero-warm">
