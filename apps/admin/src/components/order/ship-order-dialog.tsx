@@ -13,10 +13,12 @@ import {
 } from "@/components/ui/dialog";
 import { trpc } from "@/utils/trpc";
 import { DeliveryZoneSelect } from "./delivery-zone-select";
+import { autoGreenZoneId, ZonesQueryNotice, ZoneSuggestionPanel } from "./zone-suggestion-panel";
 
 interface ShipOrderDialogProps {
 	address: string;
 	addressZoneId?: number;
+	customerPhone?: number | string;
 	onOpenChange: (open: boolean) => void;
 	onSuccess: () => void;
 	open: boolean;
@@ -27,15 +29,26 @@ interface ShipOrderDialogProps {
 function ShipOrderDialogContent({
 	address,
 	addressZoneId,
+	customerPhone,
 	onOpenChange,
 	onSuccess,
 	orderId,
 	orderNumber,
 }: Omit<ShipOrderDialogProps, "open">) {
-	const [selectedZoneId, setSelectedZoneId] = useState(addressZoneId);
+	const [pickedZoneId, setPickedZoneId] = useState<number | undefined>(undefined);
 	const zonesQuery = useQuery({
 		...trpc.order.getDeliveryAddressZones.queryOptions(),
 		staleTime: 1000 * 60 * 60 * 24,
+	});
+	const trimmedAddress = address.trim();
+	const resolveZoneQuery = useQuery({
+		...trpc.order.resolveZone.queryOptions({
+			address: trimmedAddress || "UB",
+			customerPhone,
+		}),
+		enabled: trimmedAddress.length >= 4,
+		retry: false,
+		staleTime: 1000 * 60 * 10,
 	});
 	const shipOrder = useMutation(
 		trpc.order.shipOrder.mutationOptions({
@@ -47,10 +60,17 @@ function ShipOrderDialogContent({
 		}),
 	);
 
+	const resolution = resolveZoneQuery.data;
+	const selectedZoneId = pickedZoneId ?? addressZoneId ?? autoGreenZoneId(resolution);
 	const zones = zonesQuery.data ?? [];
 	const zonesReady = zonesQuery.isSuccess && zones.length > 0;
-	const selectedZoneExists = zones.some((zone) => zone.id === selectedZoneId);
-	const canSubmit = zonesReady && selectedZoneExists && !shipOrder.isPending;
+	const canSubmit =
+		zonesReady && zones.some((zone) => zone.id === selectedZoneId) && !shipOrder.isPending;
+	const submitShip = () => {
+		if (selectedZoneId !== undefined) {
+			shipOrder.mutate({ addressZoneId: selectedZoneId, orderId });
+		}
+	};
 
 	return (
 		<DialogContent className="border-border bg-card max-h-[85vh] max-w-[95vw] overflow-y-auto border sm:max-w-lg">
@@ -65,41 +85,25 @@ function ShipOrderDialogContent({
 					<p>{address || "Хаяг оруулаагүй"}</p>
 				</div>
 
-				{zonesQuery.isLoading ? (
-					<output className="text-muted-foreground flex items-center text-sm">
-						<Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" />
-						Хүргэлтийн бүсүүдийг уншиж байна...
-					</output>
-				) : null}
+				<ZonesQueryNotice
+					isEmpty={zonesQuery.isSuccess && zones.length === 0}
+					isError={zonesQuery.isError}
+					isLoading={zonesQuery.isLoading}
+					onRetry={() => void zonesQuery.refetch()}
+				/>
 
-				{zonesQuery.isError ? (
-					<div
-						className="text-destructive flex items-center justify-between gap-3 text-sm"
-						role="alert"
-					>
-						<span>Хүргэлтийн бүсүүдийг уншиж чадсангүй.</span>
-						<Button
-							onClick={() => void zonesQuery.refetch()}
-							size="sm"
-							type="button"
-							variant="outline"
-						>
-							Дахин оролдох
-						</Button>
-					</div>
-				) : null}
-
-				{zonesQuery.isSuccess && zones.length === 0 ? (
-					<p className="text-destructive text-sm" role="alert">
-						Одоогоор хүргэлтийн бүс алга байна.
-					</p>
-				) : null}
+				<ZoneSuggestionPanel
+					isLoading={resolveZoneQuery.isLoading}
+					onSelectZone={setPickedZoneId}
+					resolution={resolution}
+					selectedZoneId={selectedZoneId}
+				/>
 
 				<DeliveryZoneSelect
 					disabled={!zonesReady || shipOrder.isPending}
 					id={`order-${orderId}-delivery-zone`}
 					label="Хүргэлтийн бүс"
-					onValueChange={setSelectedZoneId}
+					onValueChange={setPickedZoneId}
 					value={selectedZoneId}
 					zones={zones}
 				/>
@@ -120,20 +124,15 @@ function ShipOrderDialogContent({
 				>
 					Болих
 				</Button>
-				<Button
-					disabled={!canSubmit}
-					onClick={() => {
-						if (!selectedZoneId) {
-							return;
-						}
-						shipOrder.mutate({ addressZoneId: selectedZoneId, orderId });
-					}}
-					type="button"
-				>
+				<Button disabled={!canSubmit} onClick={submitShip} type="button">
 					{shipOrder.isPending ? (
-						<Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" />
-					) : null}
-					{shipOrder.isPending ? "Илгээж байна..." : "TU руу илгээх"}
+						<>
+							<Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" />
+							Илгээж байна...
+						</>
+					) : (
+						"TU руу илгээх"
+					)}
 				</Button>
 			</DialogFooter>
 		</DialogContent>
@@ -143,6 +142,7 @@ function ShipOrderDialogContent({
 export default function ShipOrderDialog({
 	address,
 	addressZoneId,
+	customerPhone,
 	onOpenChange,
 	onSuccess,
 	open,
@@ -155,6 +155,7 @@ export default function ShipOrderDialog({
 				<ShipOrderDialogContent
 					address={address}
 					addressZoneId={addressZoneId}
+					customerPhone={customerPhone}
 					key={`${orderId}:${addressZoneId ?? ""}`}
 					onOpenChange={onOpenChange}
 					onSuccess={onSuccess}
