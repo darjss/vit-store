@@ -95,6 +95,7 @@ export class Admin extends Agent<Env> {
 					claimOnce: (key) => this.claimOnce(key),
 					enqueueTurn: (text, updateId, chatId) =>
 						this.enqueueTurn({ chatId, imageKeys: [], text, typingAction: "typing", updateId }),
+					releaseClaim: (key) => this.releaseClaim(key),
 				},
 				u.callback_query,
 				u.update_id,
@@ -309,6 +310,10 @@ export class Admin extends Agent<Env> {
 		}
 		void this.sql`INSERT INTO claims (\`key\`, at) VALUES (${key}, ${Date.now()})`;
 		return true;
+	}
+
+	private releaseClaim(key: string): void {
+		void this.sql`DELETE FROM claims WHERE \`key\` = ${key}`;
 	}
 
 	private chatId(): number {
