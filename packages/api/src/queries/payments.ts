@@ -573,12 +573,27 @@ export const paymentQueries = {
 				},
 			});
 		},
+		async rejectPendingTransferPayment(paymentNumber: string) {
+			const updated = await db()
+				.update(PaymentsTable)
+				.set({ status: "failed" })
+				.where(
+					and(
+						eq(PaymentsTable.paymentNumber, paymentNumber),
+						inArray(PaymentsTable.status, ["pending", "customer_claimed_paid"]),
+						isNull(PaymentsTable.deletedAt),
+					),
+				)
+				.returning({ id: PaymentsTable.id });
+			return updated.length > 0;
+		},
 		async storeQpayInvoice(paymentNumber: string, invoiceId: string) {
 			await db()
 				.update(PaymentsTable)
 				.set({ invoiceId })
 				.where(eq(PaymentsTable.paymentNumber, paymentNumber));
 		},
+
 		async updatePaymentStatus(paymentNumber: string, status: PaymentStatusType) {
 			await db()
 				.update(PaymentsTable)

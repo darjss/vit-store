@@ -10,6 +10,20 @@ import { getTransferReconciliationStub } from "~/lib/durable-objects";
 import { adminProcedure, baseProcedure, botProcedure, router } from "~/lib/trpc";
 import { generatePaymentNumber } from "~/lib/utils";
 
+const throwNotPendingConflict = async (paymentNumber: string): Promise<never> => {
+	const current = await paymentQueries.store.getPaymentByNumber(paymentNumber);
+	if (current?.status === "success") {
+		throw new TRPCError({
+			code: "CONFLICT",
+			message: "Payment already confirmed",
+		});
+	}
+	throw new TRPCError({
+		code: "CONFLICT",
+		message: `Payment is not pending (status: ${current?.status ?? "unknown"})`,
+	});
+};
+
 export function buildPaymentRouter<P extends typeof baseProcedure>(proc: P) {
 	return router({
 		confirmTransferPayment: proc
@@ -64,10 +78,7 @@ export function buildPaymentRouter<P extends typeof baseProcedure>(proc: P) {
 								message: "Bank transaction already used by another order — needs manual review",
 							});
 						}
-						throw new TRPCError({
-							code: "CONFLICT",
-							message: "Payment already confirmed or not pending",
-						});
+						await throwNotPendingConflict(input.paymentNumber);
 					}
 
 					ctx.log.info("admin.transfer_payment_confirmed", {
@@ -217,12 +228,20 @@ export function buildPaymentRouter<P extends typeof baseProcedure>(proc: P) {
 			.input(v.object({ paymentNumber: v.string() }))
 			.mutation(async ({ ctx, input }) => {
 				try {
-					await paymentQueries.store.updatePaymentStatus(input.paymentNumber, "failed");
+					const rejected = await paymentQueries.store.rejectPendingTransferPayment(
+						input.paymentNumber,
+					);
+					if (!rejected) {
+						await throwNotPendingConflict(input.paymentNumber);
+					}
 					ctx.log.info("admin.transfer_payment_rejected", {
 						paymentNumber: input.paymentNumber,
 					});
 					return { success: true as const };
 				} catch (error) {
+					if (error instanceof TRPCError) {
+						throw error;
+					}
 					ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
 						event: "admin.reject_transfer_payment_failed",
 						paymentNumber: input.paymentNumber,

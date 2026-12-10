@@ -228,7 +228,7 @@ export const sendTelegramAlert = async (
 		const photoRes = await sendPhotoToAdmins(env, photo, lines.join("\n"), {
 			inlineKeyboard,
 			silent: input.silent,
-		});
+		}).catch(() => ({ ok: false as const }));
 		if (photoRes.ok) {
 			return photoRes;
 		}

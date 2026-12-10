@@ -61,6 +61,7 @@ const clearInlineButtons = async (api: Api, chatId: number, messageId: number) =
 export type CallbackDeps = {
 	claimOnce: (key: string) => boolean;
 	enqueueTurn: (text: string, updateId: number, chatId: number) => Promise<void>;
+	releaseClaim: (key: string) => void;
 };
 
 const handleShipAllCallback = async (
@@ -247,6 +248,18 @@ const applyPaymentDecision = async (
 	return "❌ Төлбөр татгалзлаа";
 };
 
+const terminalConflictStatus = (action: "no" | "ok", detail: string): string | undefined => {
+	if (detail === "Payment already confirmed") {
+		return action === "ok"
+			? "✅ Аль хэдийн баталгаажсан"
+			: "✅ Аль хэдийн баталгаажсан (татгалзах боломжгүй)";
+	}
+	if (detail.startsWith("Payment is not pending")) {
+		return "⚠️ Төлбөр аль хэдийн хаагдсан";
+	}
+	return undefined;
+};
+
 const handlePaymentCallback = async (
 	env: Env,
 	deps: CallbackDeps,
@@ -268,7 +281,8 @@ const handlePaymentCallback = async (
 		});
 		return;
 	}
-	if (!deps.claimOnce(`pay:${action}:${paymentNumber}`)) {
+	const claimKey = `pay:${action}:${paymentNumber}`;
+	if (!deps.claimOnce(claimKey)) {
 		await api.answerCallbackQuery(query.id, { text: "Аль хэдийн гүйцэтгэсэн." });
 		return;
 	}
@@ -282,11 +296,12 @@ const handlePaymentCallback = async (
 		await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
-		if (action === "ok" && detail.includes("already confirmed")) {
-			const status = "✅ Аль хэдийн баталгаажсан";
-			await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
+		const terminal = terminalConflictStatus(action, detail);
+		if (terminal !== undefined) {
+			await appendStatusAndClearButtons(api, message, terminal, `${terminal} (${label})`);
 			return;
 		}
+		deps.releaseClaim(claimKey);
 		await api.sendMessage(
 			message.chat.id,
 			`⚠️ Төлбөр шинэчлэхэд алдаа гарлаа (${label}): ${detail}`,
