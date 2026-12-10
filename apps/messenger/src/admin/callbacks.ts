@@ -7,6 +7,7 @@ import {
 import type { Env } from "../env";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
 import { createAdminBotClient } from "./admin-bot-client";
+import { buildHandoffsCommandReply, buildUnpaidCommandReply } from "./messenger-tools";
 import { shipAllPaidPendingOrders } from "./ship-paid-orders";
 import {
 	adminApi,
@@ -208,6 +209,16 @@ const handleResumeCallback = async (
 	await conversation.adminResume();
 	await ingress.clearHandoff(resolved.threadId);
 	await api.answerCallbackQuery(query.id, { text: RESUME_CONFIRM_LINE });
+	if (message.text?.startsWith("🔴 Ээжийн хариу хэрэгтэй (")) {
+		const refreshed = await buildHandoffsCommandReply(env);
+		await api
+			.editMessageText(chatId, message.message_id, refreshed.text, {
+				link_preview_options: { is_disabled: true },
+				reply_markup: { inline_keyboard: refreshed.buttons ?? [] },
+			})
+			.catch(() => {});
+		return;
+	}
 	const who = resolved.customerName ? ` — ${resolved.customerName}` : "";
 	await appendStatusAndClearButtons(
 		api,
@@ -260,6 +271,26 @@ const terminalConflictStatus = (action: "no" | "ok", detail: string): string | u
 	return undefined;
 };
 
+const renderPaymentCallbackOutcome = async (
+	env: Env,
+	api: Api,
+	message: TelegramMessage,
+	status: string,
+	label: string,
+): Promise<void> => {
+	if (message.text?.startsWith("💳 Шалгах шилжүүлгүүд (")) {
+		const refreshed = await buildUnpaidCommandReply(env);
+		await api
+			.editMessageText(message.chat.id, message.message_id, refreshed.text, {
+				link_preview_options: { is_disabled: true },
+				reply_markup: { inline_keyboard: refreshed.buttons ?? [] },
+			})
+			.catch(() => {});
+		return;
+	}
+	await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
+};
+
 const handlePaymentCallback = async (
 	env: Env,
 	deps: CallbackDeps,
@@ -293,12 +324,12 @@ const handlePaymentCallback = async (
 	const label = orderNumber ? `№${orderNumber}` : paymentNumber;
 	try {
 		const status = await applyPaymentDecision(env, client, action, paymentNumber, orderNumber);
-		await appendStatusAndClearButtons(api, message, status, `${status} (${label})`);
+		await renderPaymentCallbackOutcome(env, api, message, status, label);
 	} catch (error) {
 		const detail = error instanceof Error ? error.message : String(error);
 		const terminal = terminalConflictStatus(action, detail);
 		if (terminal !== undefined) {
-			await appendStatusAndClearButtons(api, message, terminal, `${terminal} (${label})`);
+			await renderPaymentCallbackOutcome(env, api, message, terminal, label);
 			return;
 		}
 		deps.releaseClaim(claimKey);

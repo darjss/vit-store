@@ -293,6 +293,7 @@ export class Conversation extends Agent<Env> {
 			})),
 			paused_until: compatPausedUntil(control),
 			payments: this.store.allPayments(),
+			recentCustomerMessages: this.store.recentCustomerTexts(10).reverse(),
 		};
 	}
 
@@ -312,6 +313,47 @@ export class Conversation extends Agent<Env> {
 			});
 		}
 		return { control: next, resumed: true };
+	}
+
+	async adminSendReply(input: { resumeBot?: boolean; text: string }) {
+		const message = input.text.trim();
+		if (message.length === 0) {
+			return { ok: false as const, reason: "empty_message" as const };
+		}
+		const now = Date.now();
+		if (!this.store.within23h(now)) {
+			return { ok: false as const, reason: "outside_23h" as const };
+		}
+		const current = this.store.controlState(now);
+		const preSend = transition(current, { at: now, kind: "human_replied" }, now);
+		// Claim human control before awaiting delivery so an in-flight bot turn
+		// cannot race and double-answer the customer.
+		this.store.setControlState(preSend.next);
+		const key = `tg_reply:${now}`;
+		try {
+			await this.io().sendPart(key, { message });
+		} catch (error) {
+			this.store.setControlState(current);
+			throw error;
+		}
+		this.store.appendHumanReply(key, message, now);
+		const finalTransition =
+			input.resumeBot === true
+				? transition(preSend.next, { kind: "admin_return_to_bot" }, now)
+				: preSend;
+		this.store.setControlState(finalTransition.next);
+		this.applyIngressEffects(finalTransition.effects);
+		this.clearHandoffInIngress();
+		if (current.state !== finalTransition.next.state) {
+			log({
+				event: "control_transition",
+				from: current.state,
+				reason: input.resumeBot === true ? "admin_reply_resume" : "admin_reply",
+				thread: this.name ?? "",
+				to: finalTransition.next.state,
+			});
+		}
+		return { control: finalTransition.next, ok: true as const };
 	}
 
 	async notifyOrderDelivered(input: {

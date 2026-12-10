@@ -239,6 +239,79 @@ export class Ingress extends Agent<Env> {
 		void this.sql`DELETE FROM active_handoffs WHERE thread_id = ${threadId}`;
 	}
 
+	listActiveHandoffs(): Array<ActiveHandoffRow> {
+		return this.sql<ActiveHandoffRow>`
+			SELECT thread_id, customer_name, reason, summary, at
+			FROM active_handoffs
+			ORDER BY at ASC
+			LIMIT 20`;
+	}
+
+	findThreadsByQuery(
+		query: string,
+	): Array<{ customerName: string; lastAt: number; threadId: string }> {
+		const trimmed = query.trim();
+		if (trimmed.length === 0) {
+			return [];
+		}
+		const results: Array<{ customerName: string; lastAt: number; threadId: string }> = [];
+		const seen = new Set<string>();
+		const push = (row: { customer_name: string | null; last_at: number; thread_id: string }) => {
+			if (seen.has(row.thread_id)) {
+				return;
+			}
+			seen.add(row.thread_id);
+			results.push({
+				customerName: row.customer_name ?? "",
+				lastAt: row.last_at,
+				threadId: row.thread_id,
+			});
+		};
+		const resolved = this.resolveThread(trimmed);
+		if (resolved.threadId !== undefined) {
+			push({
+				customer_name: resolved.customerName ?? null,
+				last_at: Date.now(),
+				thread_id: resolved.threadId,
+			});
+		}
+		const digits = trimmed.replaceAll(/\D/g, "");
+		const orderMatch = this.resolveOrderThread(
+			trimmed.toUpperCase(),
+			digits.length === 8 ? digits : undefined,
+		);
+		if (orderMatch !== undefined) {
+			const row = this.sql<{ customer_name: string | null; last_at: number; thread_id: string }>`
+				SELECT thread_id, customer_name, last_at FROM threads WHERE thread_id = ${orderMatch} LIMIT 1`[0];
+			if (row !== undefined) {
+				push(row);
+			}
+		}
+		const needle = trimmed.toLowerCase();
+		const handoffs = this.sql<{ at: number; customer_name: string; thread_id: string }>`
+			SELECT thread_id, customer_name, at FROM active_handoffs ORDER BY at DESC LIMIT 100`;
+		for (const row of handoffs) {
+			if (
+				row.customer_name.toLowerCase().includes(needle) ||
+				row.thread_id.toLowerCase().includes(needle)
+			) {
+				push({ customer_name: row.customer_name, last_at: row.at, thread_id: row.thread_id });
+			}
+		}
+		const recent = this.sql<{ customer_name: string | null; last_at: number; thread_id: string }>`
+			SELECT thread_id, customer_name, last_at FROM threads ORDER BY last_at DESC LIMIT 500`;
+		for (const row of recent) {
+			if (results.length >= 5) {
+				break;
+			}
+			const name = (row.customer_name ?? "").toLowerCase();
+			if (name.includes(needle) || row.thread_id.toLowerCase().includes(needle)) {
+				push(row);
+			}
+		}
+		return results.slice(0, 5);
+	}
+
 	resolveThread(key: string): ResolvedThread {
 		const exact = this.sql<{ customer_name: string | null; thread_id: string }>`
 			SELECT thread_id, customer_name FROM threads
