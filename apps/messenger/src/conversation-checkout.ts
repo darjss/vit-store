@@ -1,3 +1,4 @@
+import { isOutOfUbZuslanAddress, type ZoneResolutionWire } from "@vit/shared";
 import { getAgentByName } from "agents";
 import type { Admin } from "./admin/admin";
 import {
@@ -109,6 +110,64 @@ const resolveCartLines = async (io: ConversationIO): Promise<Array<CartLine>> =>
 	}
 };
 
+const OUT_OF_ZONE_WARN =
+	"Энэ хаяг Улаанбаатарын хүргэлтийн бүсээс гадна байна (7 буудал / Толгойт / Ботаник / Яармаг хилээс гадна). Хүргэлтийн бүс доторх хаяг бичих эсвэл орон нутгийн унаанд тавиулах бол хэлээрэй.";
+
+const NEEDS_LANDMARK_WARN =
+	"Хаяг тань тодорхойгүй байна. Ойролцоох томоохон байршил, хотхон эсвэл дүүрэг хороогоо нэмж бичээд өгөөч?";
+
+const resolveCheckoutZone = async (
+	io: ConversationIO,
+	address: string,
+	phone: string,
+): Promise<ZoneResolutionWire | null> => {
+	try {
+		const admin = await getAgentByName<typeof io.env, Admin>(
+			io.env.Admin,
+			`telegram:${io.env.TELEGRAM_ADMIN_CHAT_ID?.trim() || "default"}`,
+		);
+		return await Promise.race([
+			admin.resolveAddressZone({ address, customerPhone: phone }),
+			new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+		]);
+	} catch {
+		return null;
+	}
+};
+
+type CustomerZoneGateResult = {
+	greenZoneId?: number;
+	warning?: string;
+};
+
+const evaluateCustomerZoneGate = async (
+	io: ConversationIO,
+	checkout: Checkout & { address: string; phone: string },
+): Promise<CustomerZoneGateResult> => {
+	const alreadyWarned = io.store.getMeta("zone_gate_rev") === String(checkout.revision);
+	if (!checkout.countryside && !alreadyWarned && isOutOfUbZuslanAddress(checkout.address)) {
+		io.store.setMeta("zone_gate_rev", String(checkout.revision));
+		return { warning: OUT_OF_ZONE_WARN };
+	}
+	const resolved = await resolveCheckoutZone(io, checkout.address, checkout.phone);
+	if (resolved === null) {
+		return {};
+	}
+	if (!checkout.countryside && !alreadyWarned) {
+		if (resolved.mode === "out_of_zone") {
+			io.store.setMeta("zone_gate_rev", String(checkout.revision));
+			return { warning: OUT_OF_ZONE_WARN };
+		}
+		if (resolved.lane === "RED" && resolved.mode === "needs_clarification") {
+			io.store.setMeta("zone_gate_rev", String(checkout.revision));
+			return { warning: NEEDS_LANDMARK_WARN };
+		}
+	}
+	return resolved.lane === "GREEN" && resolved.recommendedZoneId !== null
+		? { greenZoneId: resolved.recommendedZoneId }
+		: {};
+};
+
 export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promise<void> => {
 	const lines = await resolveCartLines(io);
 	if (lines.length === 0) {
@@ -137,12 +196,13 @@ export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promis
 		await sendOrderCreated(io, existing, `${key}:order`, lines);
 		return;
 	}
-	await createOrder(
-		io,
-		key,
-		{ ...checkout, address: checkout.address, phone: checkout.phone },
-		lines,
-	);
+	const readyCheckout = { ...checkout, address: checkout.address, phone: checkout.phone };
+	const gate = await evaluateCustomerZoneGate(io, readyCheckout);
+	if (gate.warning !== undefined) {
+		await io.sendPart(`${key}:zone_gate`, { message: gate.warning });
+		return;
+	}
+	await createOrder(io, key, readyCheckout, lines, gate.greenZoneId);
 };
 
 const sendOrderCreated = async (
@@ -192,41 +252,26 @@ const notifyBotOrder = async (
 	}
 };
 
-const resolveGreenZoneIdForCheckout = async (
-	io: ConversationIO,
-	address: string,
-	phone: string,
-): Promise<number | undefined> => {
-	try {
-		const admin = await getAgentByName<typeof io.env, Admin>(
-			io.env.Admin,
-			`telegram:${io.env.TELEGRAM_ADMIN_CHAT_ID?.trim() || "default"}`,
-		);
-		const resolved = await Promise.race([
-			admin.resolveAddressZone({ address, customerPhone: phone }),
-			new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-		]);
-		if (resolved !== null && resolved.lane === "GREEN" && resolved.recommendedZoneId !== null) {
-			return resolved.recommendedZoneId;
-		}
-		return undefined;
-	} catch {
-		return undefined;
-	}
-};
-
 const createOrder = async (
 	io: ConversationIO,
 	key: string,
 	checkout: Checkout & { address: string; phone: string },
 	lines: Array<CartLine>,
+	prefetchedGreenZoneId?: number,
 ): Promise<void> => {
 	try {
-		const addressZoneId = await resolveGreenZoneIdForCheckout(io, checkout.address, checkout.phone);
+		const resolvedZone =
+			prefetchedGreenZoneId !== undefined
+				? prefetchedGreenZoneId
+				: await resolveCheckoutZone(io, checkout.address, checkout.phone).then((r) =>
+						r !== null && r.lane === "GREEN" && r.recommendedZoneId !== null
+							? r.recommendedZoneId
+							: undefined,
+					);
 		const res = await storeClient(io.env).order.addOrder.mutate(
 			{
 				address: checkout.address,
-				addressZoneId,
+				addressZoneId: resolvedZone,
 				notes: checkout.note,
 				payAfterDelivery: !checkout.countryside,
 				paymentProvider: "transfer",
