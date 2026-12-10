@@ -4,5 +4,6 @@ export * from "./domain/product";
 export * from "./order-status";
 export * from "./schema";
 export * from "./trpc-error";
+export * from "./tu-zone";
 export * from "./types";
 export * from "./utils";

@@ -8,7 +8,12 @@ import type { Env } from "../env";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
 import { createAdminBotClient } from "./admin-bot-client";
 import { buildHandoffsCommandReply, buildUnpaidCommandReply } from "./messenger-tools";
-import { shipAllPaidPendingOrders } from "./ship-paid-orders";
+import {
+	type ResolveZoneFn,
+	shipAllPaidPendingOrders,
+	type ShipPaidOrdersResult,
+	type YellowOrderPick,
+} from "./ship-paid-orders";
 import {
 	adminApi,
 	isAdminUser,
@@ -30,10 +35,17 @@ const confirmMessages = {
 		`✅ Баталгаажууллаа (draft message ${draftMessageId}): нөөц шинэчлэлийг хэрэгжүүлнэ.`,
 } satisfies Record<string, (draftMessageId: number) => string>;
 
-const formatShipAllResult = (result: Awaited<ReturnType<typeof shipAllPaidPendingOrders>>) => {
+const formatShipAllResult = (result: ShipPaidOrdersResult) => {
 	const lines = ["📦 Илгээлтийн үр дүн", ""];
 	if (result.shipped.length > 0) {
-		lines.push(`Илгээгдсэн (${result.shipped.length}):`, ...result.shipped.map((n) => `• ${n}`));
+		const autoByOrder = new Map(result.autoResolved.map((a) => [a.orderNumber, a.zoneName]));
+		lines.push(
+			`Илгээгдсэн (${result.shipped.length}):`,
+			...result.shipped.map((n) => {
+				const auto = autoByOrder.get(n);
+				return auto === undefined ? `• ${n}` : `• ${n} (🟢 Авто: ${auto})`;
+			}),
+		);
 	}
 	if (result.skipped.length > 0) {
 		if (result.shipped.length > 0) {
@@ -50,6 +62,78 @@ const formatShipAllResult = (result: Awaited<ReturnType<typeof shipAllPaidPendin
 	return lines.join("\n");
 };
 
+const sendYellowPickButtons = async (
+	api: Api,
+	chatId: number,
+	picks: ReadonlyArray<YellowOrderPick>,
+) => {
+	for (const pick of picks.slice(0, 10)) {
+		const pct = Math.round(pick.confidence * 100);
+		const pinNote = pick.pinName !== null ? `\n📍 Pin: ${pick.pinName}` : "";
+		const text = `🟡 #${pick.orderNumber} (${pct}%)\n${pick.address}${pinNote}\nБүсээ 1 дарж илгээнэ үү:`;
+		const inline_keyboard = pick.candidates.slice(0, 3).map((c) => [
+			{
+				callback_data: `zone_ship:${pick.orderId}:${c.zoneId}:${pick.orderNumber}`,
+				text: `📦 ${c.zoneName}`,
+			},
+		]);
+		await api.sendMessage(chatId, text, {
+			link_preview_options: { is_disabled: true },
+			reply_markup: { inline_keyboard },
+		});
+	}
+};
+
+const handleZoneShipCallback = async (
+	env: Env,
+	deps: CallbackDeps,
+	api: Api,
+	query: TelegramCallbackQuery,
+	payload: string,
+): Promise<void> => {
+	const message = query.message;
+	if (message === undefined) {
+		return;
+	}
+	const [orderIdRaw, zoneIdRaw, orderNumber] = payload.split(":");
+	const orderId = Number(orderIdRaw);
+	const addressZoneId = Number(zoneIdRaw);
+	const storeApiUrl = env.STORE_API_URL?.trim();
+	const botToken = env.ADMIN_BOT_TOKEN?.trim();
+	if (
+		!Number.isSafeInteger(orderId) ||
+		orderId <= 0 ||
+		!Number.isSafeInteger(addressZoneId) ||
+		addressZoneId <= 0 ||
+		!storeApiUrl ||
+		!botToken
+	) {
+		await api.answerCallbackQuery(query.id, { text: "Захиалга эсвэл бүсийн мэдээлэл буруу." });
+		return;
+	}
+	const claimKey = `zone_ship:${orderId}`;
+	if (!deps.claimOnce(claimKey)) {
+		await api.answerCallbackQuery(query.id, { text: "Аль хэдийн илгээсэн." });
+		return;
+	}
+	await api.answerCallbackQuery(query.id, { text: "TU руу илгээж байна…" });
+	const client = createAdminBotClient(storeApiUrl, botToken);
+	const label = orderNumber ? `#${orderNumber}` : `#${orderId}`;
+	try {
+		await client.order.shipOrder.mutate({ addressZoneId, orderId });
+		await appendStatusAndClearButtons(
+			api,
+			message,
+			`✅ TU руу илгээлээ (бүс #${addressZoneId})`,
+			`✅ ${label} TU руу илгээлээ`,
+		);
+	} catch (error) {
+		deps.releaseClaim(claimKey);
+		const detail = error instanceof Error ? error.message : String(error);
+		await api.sendMessage(message.chat.id, `⚠️ ${label} илгээж чадсангүй: ${detail}`);
+	}
+};
+
 const clearInlineButtons = async (api: Api, chatId: number, messageId: number) => {
 	await api.editMessageReplyMarkup(chatId, messageId, {
 		reply_markup: { inline_keyboard: [] },
@@ -63,6 +147,7 @@ export type CallbackDeps = {
 	claimOnce: (key: string) => boolean;
 	enqueueTurn: (text: string, updateId: number, chatId: number) => Promise<void>;
 	releaseClaim: (key: string) => void;
+	resolveZone?: ResolveZoneFn;
 };
 
 const handleShipAllCallback = async (
@@ -94,12 +179,15 @@ const handleShipAllCallback = async (
 	}
 
 	const result = await withTelegramTyping(api, chatId, () =>
-		shipAllPaidPendingOrders({ botToken, storeApiUrl }),
+		shipAllPaidPendingOrders({ botToken, resolveZone: deps.resolveZone, storeApiUrl }),
 	);
 	await clearInlineButtons(api, chatId, boundMessageId);
 	await api.sendMessage(chatId, formatShipAllResult(result), {
 		link_preview_options: { is_disabled: true },
 	});
+	if (result.yellowNeedsPick.length > 0) {
+		await sendYellowPickButtons(api, chatId, result.yellowNeedsPick);
+	}
 };
 
 const isConfirmAction = (action: string): action is keyof typeof confirmMessages =>
@@ -394,6 +482,10 @@ const dispatchDirectCallback = async (
 	}
 	if (data.startsWith("pay_no:")) {
 		await handlePaymentCallback(env, deps, api, query, "no", data.slice("pay_no:".length).trim());
+		return true;
+	}
+	if (data.startsWith("zone_ship:")) {
+		await handleZoneShipCallback(env, deps, api, query, data.slice("zone_ship:".length).trim());
 		return true;
 	}
 	return false;

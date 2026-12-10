@@ -96,6 +96,7 @@ export default function OrderCard({ order, selection }: OrderCardProps) {
 			<ShipOrderDialog
 				address={order.address}
 				addressZoneId={order.addressZoneId}
+				customerPhone={order.customerPhone}
 				onOpenChange={setIsShipDialogOpen}
 				onSuccess={() => {
 					void queryClient.invalidateQueries(trpc.order.getPaginatedOrders.pathFilter());
@@ -166,6 +167,17 @@ export default function OrderCard({ order, selection }: OrderCardProps) {
 									timeZone: "Asia/Ulaanbaatar",
 								})}
 							</span>
+							{order.status === "pending" ? (
+								<span
+									className={
+										order.addressZoneId !== undefined
+											? "border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400"
+											: "border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
+									}
+								>
+									{order.addressZoneId !== undefined ? "Бүс бэлэн" : "Бүс сонгох"}
+								</span>
+							) : null}
 							<span className="ml-auto">
 								<OrderStatusBadge status={order.status} />
 							</span>
