@@ -161,7 +161,10 @@ const transitionHumanRequiredMessage = (
 	}
 	const urgent = isUrgentCustomerMessage(hasPhoto, text);
 	const sinceLastAlert = now - current.lastAlertAt;
+	// Never drop photos (e.g. a receipt sent right after handoff); debounce
+	// repeated text-only urgent pings for 2 minutes to prevent burst spam.
 	const due =
+		hasPhoto ||
 		(urgent && sinceLastAlert >= URGENT_FOLLOWUP_DEBOUNCE_MS) ||
 		sinceLastAlert >= HANDOFF_FOLLOWUP_THROTTLE_MS;
 	if (!due) {
