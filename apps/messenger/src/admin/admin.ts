@@ -7,6 +7,7 @@ import { createModel, modelName } from "../model";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
 import { handleTelegramCallback } from "./callbacks";
 import { serializeCodemodeJson } from "./codemode-boundary";
+import type { ResolveZoneDeps } from "./delivery-zones";
 import { buildChatOrderImageExtractTool, buildPurchaseImageExtractTool } from "./extract-tools";
 import { loadInboundImage } from "./inbound";
 import { adminAssistantInstructions } from "./instructions";
@@ -27,6 +28,16 @@ import {
 import { buildVision } from "./vision";
 
 const HISTORY_TURNS = 15;
+
+const placePinCacheSchema = v.nullable(
+	v.object({
+		formattedAddress: v.string(),
+		id: v.string(),
+		lat: v.number(),
+		lng: v.number(),
+		name: v.string(),
+	}),
+);
 
 type MessageRow = {
 	content: string;
@@ -79,6 +90,25 @@ export class Admin extends Agent<Env> {
 				role TEXT NOT NULL,
 				content TEXT NOT NULL,
 				created_at INTEGER NOT NULL
+			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS place_pin_cache (
+				query TEXT PRIMARY KEY,
+				hit_json TEXT,
+				at INTEGER NOT NULL
+			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS zone_resolution_logs (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				address TEXT NOT NULL,
+				lane TEXT NOT NULL,
+				mode TEXT NOT NULL,
+				zone_id INTEGER,
+				confidence REAL NOT NULL,
+				fence_status TEXT NOT NULL,
+				pin_name TEXT,
+				reason TEXT NOT NULL,
+				at INTEGER NOT NULL
 			)`;
 	}
 
@@ -317,6 +347,56 @@ export class Admin extends Agent<Env> {
 		return Number(this.name.slice("telegram:".length));
 	}
 
+	private buildZoneResolverDeps(): ResolveZoneDeps {
+		const env = this.env;
+		return {
+			getCachedPin: (queryKey) => {
+				const rows = this.sql<{ hit_json: string | null }>`
+					SELECT hit_json FROM place_pin_cache WHERE query = ${queryKey}
+				`;
+				const row = rows[0];
+				if (row === undefined) {
+					return undefined;
+				}
+				if (row.hit_json === null) {
+					return null;
+				}
+				try {
+					const parsed = v.safeParse(placePinCacheSchema, JSON.parse(row.hit_json));
+					return parsed.success ? parsed.output : undefined;
+				} catch {
+					return undefined;
+				}
+			},
+			googleMapsApiKey: env.GOOGLE_MAP_API,
+			logResolution: (entry) => {
+				void this.sql`
+					INSERT INTO zone_resolution_logs (
+						address, lane, mode, zone_id, confidence, fence_status, pin_name, reason, at
+					) VALUES (
+						${entry.address},
+						${entry.lane},
+						${entry.mode},
+						${entry.zoneId},
+						${entry.confidence},
+						${entry.fenceStatus},
+						${entry.pinName},
+						${entry.reason},
+						${Date.now()}
+					)
+				`;
+			},
+			model: createModel(env),
+			setCachedPin: (queryKey, pin) => {
+				const hitJson = pin === null ? null : JSON.stringify(pin);
+				void this.sql`
+					INSERT OR REPLACE INTO place_pin_cache (query, hit_json, at)
+					VALUES (${queryKey}, ${hitJson}, ${Date.now()})
+				`;
+			},
+		};
+	}
+
 	private buildTools(posted: { did: boolean }, chatId: number): ToolSet {
 		const env = this.env;
 		const storeApiUrl = env.STORE_API_URL ?? "http://localhost:3000";
@@ -329,6 +409,7 @@ export class Admin extends Agent<Env> {
 				botToken: env.ADMIN_BOT_TOKEN,
 				loader: env.LOADER,
 				storeApiUrl,
+				zoneResolverDeps: this.buildZoneResolverDeps(),
 			});
 		}
 		if (env.ADMIN_BOT_TOKEN !== undefined) {
