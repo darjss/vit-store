@@ -9,8 +9,12 @@ import {
 import {
 	addOrderSchema,
 	patchOrderHeaderSchema,
+	resolveZoneInputSchema,
+	resolveZonesBatchInputSchema,
+	resolveZonesBatchResponseSchema,
 	timeRangeSchema,
 	updateOrderSchema,
+	zoneResolutionSchema,
 } from "@vit/shared";
 import type { OrderStatusType } from "@vit/shared/types/order";
 import * as v from "valibot";
@@ -32,6 +36,51 @@ import {
 	type OrderStockTransitionPlan,
 	planOrderStockTransition,
 } from "./order-transition";
+
+const MESSENGER_RESOLVER_BASE = "https://messenger.amerikvitamin.mn";
+
+type MessengerZonePayload =
+	| v.InferOutput<typeof resolveZoneInputSchema>
+	| v.InferOutput<typeof resolveZonesBatchInputSchema>;
+
+async function callMessengerZoneEndpoint<
+	TSchema extends v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+>(
+	path: string,
+	payload: MessengerZonePayload,
+	botToken: string | undefined,
+	schema: TSchema,
+): Promise<v.InferOutput<TSchema>> {
+	const token = botToken?.trim();
+	if (!token) {
+		throw new TRPCError({
+			code: "PRECONDITION_FAILED",
+			message: "ADMIN_BOT_TOKEN тохируулаагүй байна",
+		});
+	}
+	const res = await fetch(`${MESSENGER_RESOLVER_BASE}${path}`, {
+		body: JSON.stringify(payload),
+		headers: {
+			"Content-Type": "application/json",
+			"X-Admin-Bot-Token": token,
+		},
+		method: "POST",
+	});
+	if (!res.ok) {
+		throw new TRPCError({
+			code: "BAD_GATEWAY",
+			message: `Бүс танигч алдаа өглөө (${res.status})`,
+		});
+	}
+	const parsed = v.safeParse(schema, await res.json().catch(() => null));
+	if (!parsed.success) {
+		throw new TRPCError({
+			code: "BAD_GATEWAY",
+			message: "Бүс танигчийн хариу буруу байна",
+		});
+	}
+	return parsed.output;
+}
 
 async function insertOrderSalesTx(
 	tx: TransactionType,
@@ -544,6 +593,27 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 					message: "Failed to patch order header",
 				});
 			}
+		}),
+		resolveZone: proc
+			.input(resolveZoneInputSchema)
+			.query(async ({ ctx, input }) =>
+				callMessengerZoneEndpoint(
+					"/admin/resolve-zone",
+					input,
+					ctx.c.env.ADMIN_BOT_TOKEN,
+					zoneResolutionSchema,
+				),
+			),
+		resolveZonesBatch: proc.input(resolveZonesBatchInputSchema).query(async ({ ctx, input }) => {
+			if (input.items.length === 0) {
+				return { results: [] };
+			}
+			return callMessengerZoneEndpoint(
+				"/admin/resolve-zones-batch",
+				input,
+				ctx.c.env.ADMIN_BOT_TOKEN,
+				resolveZonesBatchResponseSchema,
+			);
 		}),
 		restoreOrder: proc.input(v.object({ id: v.number() })).mutation(async ({ ctx, input }) => {
 			try {

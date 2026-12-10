@@ -5,9 +5,10 @@ import type { Env } from "../env";
 import { errorFields } from "../log";
 import { createModel, modelName } from "../model";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
+import { makeBotClient } from "../store";
 import { handleTelegramCallback } from "./callbacks";
 import { serializeCodemodeJson } from "./codemode-boundary";
-import type { ResolveZoneDeps } from "./delivery-zones";
+import { resolveDeliveryZone, type ResolveZoneDeps, type ZoneResolution } from "./delivery-zones";
 import { buildChatOrderImageExtractTool, buildPurchaseImageExtractTool } from "./extract-tools";
 import { loadInboundImage } from "./inbound";
 import { adminAssistantInstructions } from "./instructions";
@@ -18,6 +19,11 @@ import {
 } from "./messenger-tools";
 import { buildAdminQueryTool } from "./query-tool";
 import { createAdminBotClient } from "./admin-bot-client";
+import {
+	buildZoneKnowledgeFromHistory,
+	fetchRecentShippedOrderHistory,
+	normalizeDeliveryZones,
+} from "./read-fns";
 import { loadSkillTool, skillsIndex } from "./skills";
 import {
 	admitSender,
@@ -131,6 +137,7 @@ export class Admin extends Agent<Env> {
 					enqueueTurn: (text, updateId, chatId) =>
 						this.enqueueTurn({ chatId, imageKeys: [], text, typingAction: "typing", updateId }),
 					releaseClaim: (key) => this.releaseClaim(key),
+					resolveZone: (input) => this.resolveAddressZone(input),
 				},
 				u.callback_query,
 				u.update_id,
@@ -397,6 +404,75 @@ export class Admin extends Agent<Env> {
 		// SAFETY: the DO name is minted only as `telegram:<chatId>` by the
 		// webhook handler in index.ts.
 		return Number(this.name.slice("telegram:".length));
+	}
+
+	async resolveAddressZone(input: {
+		address: string;
+		customerPhone?: number | string | null;
+	}): Promise<ZoneResolution> {
+		const botToken = this.env.ADMIN_BOT_TOKEN?.trim();
+		const storeApiUrl = (this.env.STORE_API_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+		if (botToken === undefined || botToken === "") {
+			throw new Error("ADMIN_BOT_TOKEN missing");
+		}
+		const botClient = makeBotClient(botToken, `${storeApiUrl}/trpc/bot`);
+		const [rawZones, history] = await Promise.all([
+			botClient.order.getDeliveryAddressZones.query(),
+			fetchRecentShippedOrderHistory(botClient),
+		]);
+		return resolveDeliveryZone(
+			{
+				address: input.address,
+				customerPhone: input.customerPhone,
+				history,
+				knowledge: buildZoneKnowledgeFromHistory(history, input.address),
+				zones: normalizeDeliveryZones(rawZones),
+			},
+			this.buildZoneResolverDeps(),
+		);
+	}
+
+	async resolveAddressZonesBatch(
+		items: Array<{
+			address: string;
+			customerPhone?: number | string | null;
+			orderId: number;
+		}>,
+	): Promise<{ results: Array<{ orderId: number; resolution: ZoneResolution }> }> {
+		const botToken = this.env.ADMIN_BOT_TOKEN?.trim();
+		const storeApiUrl = (this.env.STORE_API_URL ?? "http://localhost:3000").replace(/\/+$/, "");
+		if (botToken === undefined || botToken === "") {
+			throw new Error("ADMIN_BOT_TOKEN missing");
+		}
+		const botClient = makeBotClient(botToken, `${storeApiUrl}/trpc/bot`);
+		const [rawZones, history] = await Promise.all([
+			botClient.order.getDeliveryAddressZones.query(),
+			fetchRecentShippedOrderHistory(botClient),
+		]);
+		const zones = normalizeDeliveryZones(rawZones);
+		const deps = this.buildZoneResolverDeps();
+		const results: Array<{ orderId: number; resolution: ZoneResolution }> = [];
+		const CONCURRENCY = 5;
+		for (let i = 0; i < items.length; i += CONCURRENCY) {
+			const chunk = items.slice(i, i + CONCURRENCY);
+			const settled = await Promise.all(
+				chunk.map(async (item) => ({
+					orderId: item.orderId,
+					resolution: await resolveDeliveryZone(
+						{
+							address: item.address,
+							customerPhone: item.customerPhone,
+							history,
+							knowledge: buildZoneKnowledgeFromHistory(history, item.address),
+							zones,
+						},
+						deps,
+					),
+				})),
+			);
+			results.push(...settled);
+		}
+		return { results };
 	}
 
 	private buildZoneResolverDeps(): ResolveZoneDeps {

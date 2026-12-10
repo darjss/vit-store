@@ -243,6 +243,7 @@ function OrderDetail({ orderId }: { orderId: number }) {
 			<ShipOrderDialog
 				address={order.address}
 				addressZoneId={order.addressZoneId}
+				customerPhone={order.customerPhone}
 				onOpenChange={setIsShipDialogOpen}
 				onSuccess={() => {
 					void invalidateOrder();

@@ -1,3 +1,5 @@
+import { getAgentByName } from "agents";
+import type { Admin } from "./admin/admin";
 import {
 	isCartClearPayload,
 	isIncompleteUbAddress,
@@ -190,6 +192,29 @@ const notifyBotOrder = async (
 	}
 };
 
+const resolveGreenZoneIdForCheckout = async (
+	io: ConversationIO,
+	address: string,
+	phone: string,
+): Promise<number | undefined> => {
+	try {
+		const admin = await getAgentByName<typeof io.env, Admin>(
+			io.env.Admin,
+			`telegram:${io.env.TELEGRAM_ADMIN_CHAT_ID?.trim() || "default"}`,
+		);
+		const resolved = await Promise.race([
+			admin.resolveAddressZone({ address, customerPhone: phone }),
+			new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+		]);
+		if (resolved !== null && resolved.lane === "GREEN" && resolved.recommendedZoneId !== null) {
+			return resolved.recommendedZoneId;
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+};
+
 const createOrder = async (
 	io: ConversationIO,
 	key: string,
@@ -197,9 +222,11 @@ const createOrder = async (
 	lines: Array<CartLine>,
 ): Promise<void> => {
 	try {
+		const addressZoneId = await resolveGreenZoneIdForCheckout(io, checkout.address, checkout.phone);
 		const res = await storeClient(io.env).order.addOrder.mutate(
 			{
 				address: checkout.address,
+				addressZoneId,
 				notes: checkout.note,
 				payAfterDelivery: !checkout.countryside,
 				paymentProvider: "transfer",
