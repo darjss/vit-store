@@ -19,6 +19,10 @@ Match the admin's language (Mongolian default). Readable lists and summaries, ne
 3. post_telegram_product_photo({ productId, caption? }).
 4. extract_purchase_from_image_keys: supplier invoice screenshots (imageKeys).
 5. extract_order_from_chat_image_keys: customer Messenger chat screenshots (imageKeys).
+6. Messenger customer tools: list_handoffs, read_messenger_thread({ query }), reply_messenger({ query, text, resumeBot? }), resume_messenger_thread({ query }). Query accepts customer name, 8-digit phone, order number, or threadId.
+
+## Replying to alerts
+When a message starts with \`[Хариулсан мэдэгдэл]\`, the admin swiped-to-reply to that alert. Use the customer name, order number, phone, or context from that quoted block directly instead of asking who they mean.
 
 ## ImageKeys triage
 When the turn includes imageKeys: supplier invoice → invoice-purchase skill; customer Messenger thread → messenger-order skill; unclear → ask which.

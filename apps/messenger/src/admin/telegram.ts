@@ -24,6 +24,12 @@ const telegramChatSchema = v.looseObject({
 	type: v.string(),
 });
 
+const telegramReplyTargetSchema = v.looseObject({
+	caption: v.optional(v.string()),
+	message_id: v.number(),
+	text: v.optional(v.string()),
+});
+
 export const telegramMessageSchema = v.looseObject({
 	business_connection_id: v.optional(v.string()),
 	caption: v.optional(v.string()),
@@ -33,6 +39,7 @@ export const telegramMessageSchema = v.looseObject({
 	message_id: v.number(),
 	message_thread_id: v.optional(v.number()),
 	photo: v.optional(v.array(telegramPhotoSchema)),
+	reply_to_message: v.optional(telegramReplyTargetSchema),
 	text: v.optional(v.string()),
 });
 
