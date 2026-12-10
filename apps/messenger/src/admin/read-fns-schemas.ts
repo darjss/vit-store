@@ -247,6 +247,7 @@ export {
 
 export const suggestZonesInputSchema = v.object({
 	address: v.pipe(v.string(), v.trim(), v.minLength(1)),
+	customerPhone: v.optional(v.union([v.number(), v.string()])),
 });
 
 // Live delivery zones: `id` today, `Id` from older clients.

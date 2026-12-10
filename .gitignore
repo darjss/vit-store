@@ -25,7 +25,6 @@ vit/
 executor.jsonc
 product-stock.md
 product-stock-retry.md
-delivery-zone.png
 
 # Environment files
 .env*
