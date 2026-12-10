@@ -236,8 +236,10 @@ const findCustomerPhone = (deps: ToolDeps): string | undefined => {
 };
 
 type DbOrderLookup = {
+	createdAt: string;
 	items: Array<{ name: string; price: number; qty: number }>;
 	orderNumber: string;
+	orderStatus: string;
 	paymentNumber: string | null;
 	paymentProvider: string | null;
 	paymentStatus: string;
@@ -245,7 +247,11 @@ type DbOrderLookup = {
 	total: number;
 };
 
-const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbOrderLookup>> => {
+const lookupDbOrdersByPhone = async (
+	env: Env,
+	phone: string,
+	includeClosed = false,
+): Promise<Array<DbOrderLookup>> => {
 	const client = botClient(env);
 	if (client === undefined) {
 		return [];
@@ -264,11 +270,14 @@ const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbO
 		return res.orders
 			.filter(
 				(o) =>
-					String(o.customerPhone) === phone && o.status !== "cancelled" && o.status !== "refunded",
+					String(o.customerPhone) === phone &&
+					(includeClosed || (o.status !== "cancelled" && o.status !== "refunded")),
 			)
 			.map((o) => ({
+				createdAt: o.createdAt instanceof Date ? o.createdAt.toISOString() : String(o.createdAt),
 				items: o.products.map((p) => ({ name: p.name, price: p.price, qty: p.quantity })),
 				orderNumber: o.orderNumber,
+				orderStatus: o.status,
 				paymentNumber: o.paymentNumber,
 				paymentProvider: o.paymentProvider,
 				paymentStatus: o.paymentStatus,
@@ -495,6 +504,20 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 		execute: async () => {
 			const payment = deps.latestPayment();
 			if (!payment) {
+				const phone = findCustomerPhone(deps);
+				if (phone) {
+					const dbOrders = await lookupDbOrdersByPhone(env, phone, true);
+					const latestDb = dbOrders[0];
+					if (latestDb !== undefined) {
+						return {
+							createdAt: latestDb.createdAt,
+							orderNumber: latestDb.orderNumber,
+							orderStatus: latestDb.orderStatus,
+							paymentStatus: latestDb.paymentStatus,
+							total: latestDb.total,
+						};
+					}
+				}
 				return { none: true as const };
 			}
 			let paymentStatus = payment.status;

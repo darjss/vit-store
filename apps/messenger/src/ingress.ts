@@ -444,9 +444,9 @@ export class Ingress extends Agent<Env> {
 		if (summary === undefined) {
 			return;
 		}
-		const sent = await sendTelegramOpsNote(this.env, summary, SUMMARY_INLINE_BUTTONS).catch(
-			() => undefined,
-		);
+		const sent = await sendTelegramOpsNote(this.env, summary, SUMMARY_INLINE_BUTTONS, {
+			silent: true,
+		}).catch(() => undefined);
 		if (sent?.ok) {
 			this.setOpsMeta("last_digest_slot", slot);
 		}
@@ -476,16 +476,17 @@ export class Ingress extends Agent<Env> {
 	}
 
 	private async notifyDispatchErrorOnce(orderNumber: string): Promise<void> {
-		const key = `dispatch_err:${orderNumber}`;
-		if (this.getOpsMeta(key) !== undefined) {
+		const now = Date.now();
+		const lastAt = Number(this.getOpsMeta("dispatch_err_last_at") ?? "0");
+		if (Number.isFinite(lastAt) && lastAt > 0 && now - lastAt < 2 * 60 * 60_000) {
 			return;
 		}
 		const res = await sendTelegramOpsNote(
 			this.env,
-			`⚠️ №${orderNumber} Савлагч руу автоматаар илгээгдсэнгүй (24ц мессежийн цонх хаагдсан байж магадгүй). Савлагчаас мессеж бичүүлээд "Илгээгүйг явуулах" товчоо дарна уу.`,
+			`⚠️ Савлагч руу захиалга автоматаар илгээгдсэнгүй (№${orderNumber} г.м., 24ц мессежийн цонх хаагдсан байж магадгүй). Савлагчаас мессеж бичүүлээд "Илгээгүйг явуулах" товчоо дарна уу.`,
 		).catch(() => undefined);
 		if (res?.ok) {
-			this.setOpsMeta(key, String(Date.now()));
+			this.setOpsMeta("dispatch_err_last_at", String(now));
 		}
 	}
 
