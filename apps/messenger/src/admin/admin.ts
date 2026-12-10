@@ -140,40 +140,35 @@ export class Admin extends Agent<Env> {
 			await this.sendDailySummary(chatId, updateId);
 			return true;
 		}
-		if (/^\/(handoffs|хариу)$/i.test(rawText)) {
-			void this.sql`INSERT OR IGNORE INTO seen (update_id) VALUES (${updateId})`;
-			const api = adminApi(this.env);
-			if (api !== undefined) {
-				const reply = await buildHandoffsCommandReply(this.env);
-				await api.sendMessage(chatId, reply.text, {
-					link_preview_options: { is_disabled: true },
-					reply_markup: reply.buttons ? { inline_keyboard: reply.buttons } : undefined,
-				});
-			}
-			return true;
+		const buildReply = /^\/(handoffs|хариу)$/i.test(rawText)
+			? buildHandoffsCommandReply
+			: /^\/(unpaid|төлбөр)$/i.test(rawText)
+				? buildUnpaidCommandReply
+				: undefined;
+		if (buildReply === undefined) {
+			return false;
 		}
-		if (/^\/(unpaid|төлбөр)$/i.test(rawText)) {
-			void this.sql`INSERT OR IGNORE INTO seen (update_id) VALUES (${updateId})`;
-			const api = adminApi(this.env);
-			if (api !== undefined) {
-				const reply = await buildUnpaidCommandReply(this.env);
-				await api.sendMessage(chatId, reply.text, {
-					link_preview_options: { is_disabled: true },
-					reply_markup: reply.buttons ? { inline_keyboard: reply.buttons } : undefined,
-				});
-			}
-			return true;
+		const api = adminApi(this.env);
+		if (api !== undefined) {
+			const reply = await buildReply(this.env);
+			await api.sendMessage(chatId, reply.text, {
+				link_preview_options: { is_disabled: true },
+				reply_markup: reply.buttons ? { inline_keyboard: reply.buttons } : undefined,
+			});
 		}
-		return false;
+		void this.sql`INSERT OR IGNORE INTO seen (update_id) VALUES (${updateId})`;
+		return true;
 	}
 
 	private extractMessageText(message: TelegramMessage): string {
 		const baseText = message.text?.trim() ?? message.caption?.trim() ?? "";
 		const replyQuote =
 			message.reply_to_message?.text?.trim() ?? message.reply_to_message?.caption?.trim() ?? "";
-		return replyQuote.length > 0 && baseText.length > 0
-			? `[Хариулсан мэдэгдэл]\n${replyQuote.slice(0, 600)}\n\n${baseText}`
-			: baseText;
+		if (replyQuote.length === 0) {
+			return baseText;
+		}
+		const quoteHeader = `[Хариулсан мэдэгдэл]\n${replyQuote.slice(0, 600)}`;
+		return baseText.length > 0 ? `${quoteHeader}\n\n${baseText}` : quoteHeader;
 	}
 
 	private async dispatchMessage(message: TelegramMessage, updateId: number): Promise<boolean> {

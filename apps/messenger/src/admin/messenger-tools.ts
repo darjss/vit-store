@@ -75,6 +75,7 @@ export const buildMessengerAdminTools = (env: Env): ToolSet => ({
 					status: p.status,
 					total: p.total,
 				})),
+				recentCustomerMessages: snapshot.recentCustomerMessages,
 				threadId: resolved.match.threadId,
 			};
 		},
