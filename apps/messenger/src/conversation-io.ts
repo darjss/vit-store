@@ -1,9 +1,17 @@
 import type { ConversationStore } from "./conversation-store";
 import type { Env } from "./env";
 import { log } from "./log";
+import type { FetchedPhoto } from "./photos";
 import { sendCards } from "./render";
+import type { TelegramInlineButton } from "./telegram";
 import type { AdProduct } from "./tools";
 import { send, type ZernioSendBody } from "./zernio";
+
+export type HandoffAlertOptions = {
+	buttons?: Array<Array<TelegramInlineButton>>;
+	photo?: FetchedPhoto;
+	photoUrl?: string;
+};
 
 // Single shared IO surface passed into checkout & payment modules. Replaces
 // duplicate per-coordinator callback bags and parses thread ids once.
@@ -13,7 +21,12 @@ export type ConversationIO = {
 	conversationId: string;
 	customerName(): string | undefined;
 	env: Env;
-	handoffToAdmin(reason: string, sendKey: string, extraLines?: Array<string>): Promise<void>;
+	handoffToAdmin(
+		reason: string,
+		sendKey: string,
+		extraLines?: Array<string>,
+		opts?: HandoffAlertOptions,
+	): Promise<void>;
 	markAdPivoted(): void;
 	recordOrderThread(orderNumber: string, phone?: string): void;
 	sendCards(ids: Array<number>, key: string): Promise<boolean>;
@@ -39,7 +52,12 @@ export const parseThreadId = (thread: string) => {
 export const createConversationIO = (opts: {
 	adProducts(): Promise<Array<AdProduct>>;
 	env: Env;
-	handoffToAdmin(reason: string, sendKey: string, extraLines?: Array<string>): Promise<void>;
+	handoffToAdmin(
+		reason: string,
+		sendKey: string,
+		extraLines?: Array<string>,
+		alertOpts?: HandoffAlertOptions,
+	): Promise<void>;
 	recordOrderThread(orderNumber: string, phone?: string): void;
 	store: ConversationStore;
 	thread: string;

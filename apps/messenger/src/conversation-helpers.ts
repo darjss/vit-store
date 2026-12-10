@@ -4,7 +4,7 @@ import * as v from "valibot";
 import { phonesInText } from "./cart";
 import type { InboxRow } from "./conversation-store";
 import type { Env } from "./env";
-import { fetchImageParts } from "./photos";
+import { fetchImageParts, type FetchedPhoto } from "./photos";
 import { paymentToolOutputSchema, type PaymentAction } from "./tools";
 import type { ListedMessage } from "./zernio";
 
@@ -226,6 +226,7 @@ export const buildUserMessages = async (
 	env: Env,
 	items: Array<InboundItem>,
 ): Promise<{
+	firstPhoto: FetchedPhoto | undefined;
 	firstPhotoUrl: string | undefined;
 	hadPhotos: boolean;
 	persistedUserMessage: ModelMessage;
@@ -245,11 +246,17 @@ export const buildUserMessages = async (
 	const imageParts = (
 		await Promise.all(items.map((i) => fetchImageParts(env, i.attachments ?? [])))
 	).flat();
+	const firstPart = imageParts[0];
+	const firstPhoto: FetchedPhoto | undefined =
+		firstPart !== undefined && firstPart.image instanceof Uint8Array
+			? { bytes: firstPart.image, mediaType: firstPart.mediaType ?? "image/jpeg" }
+			: undefined;
 	const userParts: Array<ImagePart | TextPart> = [
 		...(text.length > 0 ? [{ text, type: "text" as const }] : []),
 		...imageParts,
 	];
 	return {
+		firstPhoto,
 		firstPhotoUrl,
 		hadPhotos: firstPhotoUrl !== undefined,
 		persistedUserMessage: {

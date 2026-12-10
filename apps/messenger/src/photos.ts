@@ -29,6 +29,7 @@ const PHOTO_TIMEOUT_MS = 8000;
 const PHOTO_MAX_BYTES = 5_000_000;
 
 export type InboundAttachment = { type: string; url?: string | null };
+export type FetchedPhoto = { bytes: Uint8Array; mediaType: string };
 
 // Reads a response body while counting bytes; aborts and returns undefined
 // past the cap.
@@ -61,43 +62,57 @@ const readCapped = async (body: ReadableStream<Uint8Array>): Promise<Uint8Array 
 	return bytes;
 };
 
+// Fetches one allowlisted image url with timeout + size cap.
+export const fetchAllowedImage = async (
+	env: Env,
+	url: string,
+): Promise<FetchedPhoto | undefined> => {
+	if (!isAllowedHost(url, allowedHosts(env))) {
+		return undefined;
+	}
+	try {
+		const response = await fetch(url, { signal: AbortSignal.timeout(PHOTO_TIMEOUT_MS) });
+		if (!response.ok || response.body === null) {
+			return undefined;
+		}
+		// Enforce the size cap before and while reading: a declared
+		// content-length over the cap or a body that grows past it aborts.
+		const declared = Number(response.headers.get("content-length") ?? "0");
+		if (declared > PHOTO_MAX_BYTES) {
+			await response.body.cancel();
+			return undefined;
+		}
+		const bytes = await readCapped(response.body);
+		if (bytes === undefined) {
+			return undefined;
+		}
+		return {
+			bytes,
+			mediaType: response.headers.get("content-type") ?? "image/jpeg",
+		};
+	} catch {
+		return undefined;
+	}
+};
+
 // Fetches image attachments into AI SDK image parts. Expired or oversized urls
 // are skipped — the text turn still runs.
 export const fetchImageParts = async (
 	env: Env,
 	attachments: Array<InboundAttachment>,
 ): Promise<Array<ImagePart>> => {
-	const hosts = allowedHosts(env);
 	const urls = attachments.flatMap((a) =>
-		a.type === "image" && a.url !== undefined && a.url !== null && isAllowedHost(a.url, hosts)
-			? [a.url]
-			: [],
+		a.type === "image" && a.url !== undefined && a.url !== null ? [a.url] : [],
 	);
 	const parts: Array<ImagePart> = [];
 	for (const url of urls) {
-		try {
-			const response = await fetch(url, { signal: AbortSignal.timeout(PHOTO_TIMEOUT_MS) });
-			if (!response.ok || response.body === null) {
-				continue;
-			}
-			// Enforce the size cap before and while reading: a declared
-			// content-length over the cap or a body that grows past it aborts.
-			const declared = Number(response.headers.get("content-length") ?? "0");
-			if (declared > PHOTO_MAX_BYTES) {
-				await response.body.cancel();
-				continue;
-			}
-			const bytes = await readCapped(response.body);
-			if (bytes === undefined) {
-				continue;
-			}
+		const fetched = await fetchAllowedImage(env, url);
+		if (fetched !== undefined) {
 			parts.push({
-				image: bytes,
-				mediaType: response.headers.get("content-type") ?? "image/jpeg",
+				image: fetched.bytes,
+				mediaType: fetched.mediaType,
 				type: "image",
 			});
-		} catch {
-			// skip
 		}
 	}
 	return parts;
