@@ -247,7 +247,11 @@ type DbOrderLookup = {
 	total: number;
 };
 
-const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbOrderLookup>> => {
+const lookupDbOrdersByPhone = async (
+	env: Env,
+	phone: string,
+	includeClosed = false,
+): Promise<Array<DbOrderLookup>> => {
 	const client = botClient(env);
 	if (client === undefined) {
 		return [];
@@ -266,7 +270,8 @@ const lookupDbOrdersByPhone = async (env: Env, phone: string): Promise<Array<DbO
 		return res.orders
 			.filter(
 				(o) =>
-					String(o.customerPhone) === phone && o.status !== "cancelled" && o.status !== "refunded",
+					String(o.customerPhone) === phone &&
+					(includeClosed || (o.status !== "cancelled" && o.status !== "refunded")),
 			)
 			.map((o) => ({
 				createdAt: o.createdAt instanceof Date ? o.createdAt.toISOString() : String(o.createdAt),
@@ -501,7 +506,7 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 			if (!payment) {
 				const phone = findCustomerPhone(deps);
 				if (phone) {
-					const dbOrders = await lookupDbOrdersByPhone(env, phone);
+					const dbOrders = await lookupDbOrdersByPhone(env, phone, true);
 					const latestDb = dbOrders[0];
 					if (latestDb !== undefined) {
 						return {
