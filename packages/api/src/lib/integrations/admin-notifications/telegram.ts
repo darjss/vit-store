@@ -8,12 +8,6 @@ type TelegramAdminConfig = {
 	token: string;
 };
 
-type ProductImageInput = {
-	imageUrl?: string;
-	name: string;
-	quantity: number;
-};
-
 let bot: Bot | undefined;
 let initPromise: Promise<void> | undefined;
 
@@ -168,73 +162,4 @@ export const sendTelegramPhoto = async (photoUrl: string, caption?: string) => {
 			? api.sendPhoto({ caption, chat_id: chatId, photo })
 			: api.sendPhoto({ chat_id: chatId, photo }),
 	);
-};
-
-const sendSinglePhoto = async (blob: Blob, caption: string | undefined) => {
-	await forEachChat((api, chatId) =>
-		caption
-			? api.sendPhoto({ caption, chat_id: chatId, photo: blob })
-			: api.sendPhoto({ chat_id: chatId, photo: blob }),
-	);
-};
-
-const sendPhotoAlbum = async (blobs: Array<Blob>) => {
-	await forEachChat((api, chatId) =>
-		api.sendMediaGroup({
-			chat_id: chatId,
-			media: blobs.map((blob) => ({
-				media: blob,
-				type: "photo" as const,
-			})),
-		}),
-	);
-};
-
-const safeSendSinglePhoto = async (blob: Blob, caption: string | undefined) => {
-	try {
-		await sendSinglePhoto(blob, caption);
-	} catch {
-		// Skip broken/oversized images; other products may still send.
-	}
-};
-
-const safeSendPhotoChunk = async (chunk: Array<{ blob: Blob; product: ProductImageInput }>) => {
-	if (chunk.length === 1) {
-		const { blob, product } = chunk[0];
-		await safeSendSinglePhoto(blob, `${product.name} x${product.quantity}`);
-		return;
-	}
-	try {
-		await sendPhotoAlbum(chunk.map(({ blob }) => blob));
-	} catch {
-		for (const { blob, product } of chunk) {
-			await safeSendSinglePhoto(blob, `${product.name} x${product.quantity}`);
-		}
-	}
-};
-
-export const sendTelegramProductImages = async (products: Array<ProductImageInput>) => {
-	const loaded = (
-		await Promise.all(
-			products.map(async (product) => {
-				if (!product.imageUrl) {
-					return null;
-				}
-				try {
-					const blob = await fetchImageBlob(product.imageUrl);
-					return { blob, product };
-				} catch {
-					return null;
-				}
-			}),
-		)
-	).filter((item) => item !== null);
-
-	if (loaded.length === 0) {
-		return;
-	}
-
-	for (let index = 0; index < loaded.length; index += 10) {
-		await safeSendPhotoChunk(loaded.slice(index, index + 10));
-	}
 };

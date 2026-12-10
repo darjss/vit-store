@@ -182,7 +182,9 @@ const notifyBotOrder = async (
 		`Утас: ${checkout.phone}`,
 		checkout.countryside ? "Хөдөө · шилжүүлгээ хүлээнэ" : "УБ · хүргэлт дээр төлнө",
 	].join("\n");
-	const res = await sendTelegramOpsNote(io.env, text).catch(() => undefined);
+	const res = await sendTelegramOpsNote(io.env, text, undefined, { silent: true }).catch(
+		() => undefined,
+	);
 	if (res?.ok) {
 		io.store.markOutbox(key);
 	}
