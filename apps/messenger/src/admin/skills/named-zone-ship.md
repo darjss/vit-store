@@ -11,8 +11,10 @@ description: >-
 
 ## One order
 
-1. If the order already has `addressZoneId`, go to step 3. Otherwise run `order.suggestZonesForAddress({ address })` with the order's address and deliver the top 2-3 `zoneName`s as choices.
-   Done when the admin picked a name.
+1. If the order already has `addressZoneId`, go to step 3. Otherwise run `order.suggestZonesForAddress({ address, customerPhone })` with the order's address (and phone if known).
+   - If `lane === "RED"` and `mode === "out_of_zone"`, tell the admin the address is outside TU Delivery's UB boundary (`outsideKm` km outside) and ask whether to cancel/pickup or pick a countryside terminal zone instead.
+   - Otherwise deliver the top 2-3 `candidates[].zoneName`s (noting `recommendedZoneName` first) as choices.
+     Done when the admin picked a name.
 
 2. Take the picked name's `zoneId` from that suggestion result. When the admin names a zone outside the list, find it in `order.getDeliveryAddressZones()`.
    Done when you hold one `zoneId`.

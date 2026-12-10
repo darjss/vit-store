@@ -14,6 +14,7 @@ export interface Env extends Cloudflare.Env {
 	Conversation: DurableObjectNamespace<Conversation>;
 	COURIER_TOKEN?: string;
 	CUTOVER_AT?: string;
+	GOOGLE_MAP_API?: string;
 	INBOX_RECOVER_SECONDS?: string;
 	Ingress: DurableObjectNamespace<Ingress>;
 	LLM?: Fetcher;

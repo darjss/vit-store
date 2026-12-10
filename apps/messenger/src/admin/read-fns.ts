@@ -1,6 +1,12 @@
 import * as v from "valibot";
 import { makeBotClient } from "../store";
-import { addressTokens, rankZoneCandidates, type ZoneKnowledge } from "./delivery-zones";
+import {
+	addressTokens,
+	type HistoricalOrderRef,
+	resolveDeliveryZone,
+	type ResolveZoneDeps,
+	type ZoneKnowledge,
+} from "./delivery-zones";
 import { bindInput, bindVoid, bindWireInput, type CodemodeFn } from "./codemode-boundary";
 import {
 	addBrandSchema,
@@ -80,9 +86,11 @@ interface ResolvedProvider {
 export function buildReadFns({
 	botToken,
 	storeApiUrl,
+	zoneResolverDeps,
 }: {
 	botToken: string;
 	storeApiUrl: string;
+	zoneResolverDeps?: ResolveZoneDeps;
 }): Array<ResolvedProvider> {
 	const botClient = makeBotClient(botToken, `${storeApiUrl.replace(/\/+$/, "")}/trpc/bot`);
 
@@ -120,21 +128,30 @@ export function buildReadFns({
 				shipOrder: bindInput(shipOrderInputSchema, (input) =>
 					botClient.order.shipOrder.mutate(input),
 				),
-				// Rank a few ship zones for an address: live zone-name overlap +
-				// recent shipped orders that share address tokens. Returns zoneId
-				// for shipOrder; never show ids to the admin, use zoneName.
-				suggestZonesForAddress: bindInput(suggestZonesInputSchema, async ({ address }) => {
-					const zones = normalizeDeliveryZones(
-						await botClient.order.getDeliveryAddressZones.query(),
-					);
-					const knowledge = await buildZoneKnowledgeFromShippedOrders(botClient, address);
-					return rankZoneCandidates(address, zones, knowledge).map((c) => ({
-						evidence: c.evidence,
-						score: c.score,
-						zoneId: c.zoneId,
-						zoneName: c.zoneName,
-					}));
-				}),
+				// Resolve TU delivery zone using Stage 0 bilingual/entity memory +
+				// Stage 1 Places API (New) & 28-vertex official concave fence +
+				// Stage 2 pin-verified gpt-6.1-terra. Returns lane (GREEN/YELLOW/RED),
+				// fence status, recommended zone, and top ranked candidates.
+				suggestZonesForAddress: bindInput(
+					suggestZonesInputSchema,
+					async ({ address, customerPhone }) => {
+						const [rawZones, shipped] = await Promise.all([
+							botClient.order.getDeliveryAddressZones.query(),
+							fetchRecentShippedHistory(botClient, address),
+						]);
+						const zones = normalizeDeliveryZones(rawZones);
+						return resolveDeliveryZone(
+							{
+								address,
+								customerPhone,
+								history: shipped.history,
+								knowledge: shipped.knowledge,
+								zones,
+							},
+							zoneResolverDeps,
+						);
+					},
+				),
 				updateOrder: bindInput(updateOrderSchema, (input) =>
 					botClient.order.updateOrder.mutate(input),
 				),
@@ -459,37 +476,42 @@ const normalizeDeliveryZones = (raw: v.InferInput<typeof deliveryZonesWireSchema
 		zoneName: zone.zoneName,
 	}));
 
-const buildZoneKnowledgeFromShippedOrders = async (
+const fetchRecentShippedHistory = async (
 	botClient: ReturnType<typeof makeBotClient>,
 	address: string,
-): Promise<Array<ZoneKnowledge>> => {
-	const target = new Set(addressTokens(address));
-	if (target.size === 0) {
-		return [];
-	}
-
+): Promise<{ history: Array<HistoricalOrderRef>; knowledge: Array<ZoneKnowledge> }> => {
 	const page = await botClient.order.getPaginatedOrders.query({
-		orderStatus: "shipped",
+		orderStatuses: ["shipped", "delivered"],
 		page: 1,
-		pageSize: 50,
+		pageSize: 200,
 		sortDirection: "desc",
 		sortField: "createdAt",
 	});
 
+	const target = new Set(addressTokens(address));
+	const history: Array<HistoricalOrderRef> = [];
 	const byZone = new Map<number, { aliasCounts: Map<string, number>; orderCount: number }>();
 
 	for (const order of page.orders) {
 		const zoneId = order.addressZoneId;
-		if (zoneId === undefined || zoneId === null) {
+		const orderAddress = order.address ?? "";
+		if (zoneId === undefined || zoneId === null || orderAddress.trim().length < 4) {
 			continue;
 		}
-		const overlap = addressTokens(order.address ?? "").filter((t) => target.has(t));
+		history.push({
+			address: orderAddress,
+			addressZoneId: zoneId,
+			customerPhone: order.customerPhone,
+		});
+		if (target.size === 0) {
+			continue;
+		}
+		const overlap = addressTokens(orderAddress).filter((t) => target.has(t));
 		if (overlap.length === 0) {
 			continue;
 		}
-
 		let entry = byZone.get(zoneId);
-		if (!entry) {
+		if (entry === undefined) {
 			entry = { aliasCounts: new Map(), orderCount: 0 };
 			byZone.set(zoneId, entry);
 		}
@@ -499,9 +521,10 @@ const buildZoneKnowledgeFromShippedOrders = async (
 		}
 	}
 
-	return [...byZone.entries()].map(([zoneId, entry]) => ({
+	const knowledge = [...byZone.entries()].map(([zoneId, entry]) => ({
 		aliases: [...entry.aliasCounts.entries()].map(([token, count]) => ({ count, token })),
 		orderCount: entry.orderCount,
 		zoneId,
 	}));
+	return { history, knowledge };
 };
