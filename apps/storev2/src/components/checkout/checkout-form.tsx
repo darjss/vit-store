@@ -1,7 +1,7 @@
 import { useMutation } from "@tanstack/solid-query";
 import { Image } from "@unpic/solid";
 import type { CustomerSelectType, newOrderType } from "@vit/shared";
-import { phoneSchema } from "@vit/shared";
+import { isOutOfUbZuslanAddress, phoneSchema } from "@vit/shared";
 import { deliveryFee } from "@vit/shared/constants";
 import {
 	createEffect,
@@ -399,11 +399,22 @@ const CheckoutForm = (props: {
 															{/* Address */}
 															<form.AppField
 																children={(field) => (
-																	<field.FormTextArea
-																		autoComplete="street-address"
-																		label="Хаяг"
-																		placeholder="Байр, тоот, давхар"
-																	/>
+																	<div class="space-y-1.5">
+																		<field.FormTextArea
+																			autoComplete="street-address"
+																			label="Хаяг"
+																			placeholder="Байр, тоот, давхар"
+																		/>
+																		<Show when={isOutOfUbZuslanAddress(field().state.value)}>
+																			<p
+																				class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs leading-snug text-amber-800 dark:text-amber-300"
+																				role="status"
+																			>
+																				Анхаар: зуслан болон хотын захаас гаднах хаяг УБ хүргэлтийн
+																				бүсээс гадна байж болзошгүй. <DeliveryInfoSheet />
+																			</p>
+																		</Show>
+																	</div>
 																)}
 																name="address"
 															/>
