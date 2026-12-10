@@ -470,16 +470,46 @@ export function buildReadFns({
 }
 
 /** Wire may use `id` (current) or `Id` (older delivery clients). */
-const normalizeDeliveryZones = (raw: v.InferInput<typeof deliveryZonesWireSchema>) =>
+export const normalizeDeliveryZones = (raw: v.InferInput<typeof deliveryZonesWireSchema>) =>
 	raw.map((zone) => ({
 		zoneId: "id" in zone ? zone.id : zone.Id,
 		zoneName: zone.zoneName,
 	}));
 
-const fetchRecentShippedHistory = async (
-	botClient: ReturnType<typeof makeBotClient>,
+export const buildZoneKnowledgeFromHistory = (
+	history: ReadonlyArray<HistoricalOrderRef>,
 	address: string,
-): Promise<{ history: Array<HistoricalOrderRef>; knowledge: Array<ZoneKnowledge> }> => {
+): Array<ZoneKnowledge> => {
+	const target = new Set(addressTokens(address));
+	if (target.size === 0) {
+		return [];
+	}
+	const byZone = new Map<number, { aliasCounts: Map<string, number>; orderCount: number }>();
+	for (const order of history) {
+		const overlap = addressTokens(order.address).filter((t) => target.has(t));
+		if (overlap.length === 0) {
+			continue;
+		}
+		let entry = byZone.get(order.addressZoneId);
+		if (entry === undefined) {
+			entry = { aliasCounts: new Map(), orderCount: 0 };
+			byZone.set(order.addressZoneId, entry);
+		}
+		entry.orderCount += 1;
+		for (const token of overlap) {
+			entry.aliasCounts.set(token, (entry.aliasCounts.get(token) ?? 0) + 1);
+		}
+	}
+	return [...byZone.entries()].map(([zoneId, entry]) => ({
+		aliases: [...entry.aliasCounts.entries()].map(([token, count]) => ({ count, token })),
+		orderCount: entry.orderCount,
+		zoneId,
+	}));
+};
+
+export const fetchRecentShippedOrderHistory = async (
+	botClient: ReturnType<typeof makeBotClient>,
+): Promise<Array<HistoricalOrderRef>> => {
 	const page = await botClient.order.getPaginatedOrders.query({
 		orderStatuses: ["shipped", "delivered"],
 		page: 1,
@@ -487,11 +517,7 @@ const fetchRecentShippedHistory = async (
 		sortDirection: "desc",
 		sortField: "createdAt",
 	});
-
-	const target = new Set(addressTokens(address));
 	const history: Array<HistoricalOrderRef> = [];
-	const byZone = new Map<number, { aliasCounts: Map<string, number>; orderCount: number }>();
-
 	for (const order of page.orders) {
 		const zoneId = order.addressZoneId;
 		const orderAddress = order.address ?? "";
@@ -503,28 +529,17 @@ const fetchRecentShippedHistory = async (
 			addressZoneId: zoneId,
 			customerPhone: order.customerPhone,
 		});
-		if (target.size === 0) {
-			continue;
-		}
-		const overlap = addressTokens(orderAddress).filter((t) => target.has(t));
-		if (overlap.length === 0) {
-			continue;
-		}
-		let entry = byZone.get(zoneId);
-		if (entry === undefined) {
-			entry = { aliasCounts: new Map(), orderCount: 0 };
-			byZone.set(zoneId, entry);
-		}
-		entry.orderCount += 1;
-		for (const token of overlap) {
-			entry.aliasCounts.set(token, (entry.aliasCounts.get(token) ?? 0) + 1);
-		}
 	}
+	return history;
+};
 
-	const knowledge = [...byZone.entries()].map(([zoneId, entry]) => ({
-		aliases: [...entry.aliasCounts.entries()].map(([token, count]) => ({ count, token })),
-		orderCount: entry.orderCount,
-		zoneId,
-	}));
-	return { history, knowledge };
+const fetchRecentShippedHistory = async (
+	botClient: ReturnType<typeof makeBotClient>,
+	address: string,
+): Promise<{ history: Array<HistoricalOrderRef>; knowledge: Array<ZoneKnowledge> }> => {
+	const history = await fetchRecentShippedOrderHistory(botClient);
+	return {
+		history,
+		knowledge: buildZoneKnowledgeFromHistory(history, address),
+	};
 };

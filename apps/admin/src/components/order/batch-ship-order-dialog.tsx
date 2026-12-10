@@ -13,10 +13,12 @@ import {
 import { mutationErrorMessage } from "@/lib/mutation-error";
 import { trpc } from "@/utils/trpc";
 import { DeliveryZoneSelect } from "./delivery-zone-select";
+import { ZonesQueryNotice, ZoneSuggestionPanel } from "./zone-suggestion-panel";
 
 interface BatchShipOrder {
 	address: string;
 	addressZoneId?: number;
+	customerPhone?: number | string;
 	id: number;
 	orderNumber: string;
 }
@@ -37,31 +39,61 @@ interface BatchShipOrderDialogProps {
 	orders: Array<BatchShipOrder>;
 }
 
-function buildInitialZoneIds(orders: Array<BatchShipOrder>) {
-	return Object.fromEntries(orders.map((order) => [order.id, order.addressZoneId]));
-}
-
 function BatchShipOrderDialogContent({
 	onComplete,
 	onOpenChange,
 	orders,
 }: Omit<BatchShipOrderDialogProps, "open">) {
-	const [draftZoneIds, setDraftZoneIds] = useState<Record<number, number | undefined>>(() =>
-		buildInitialZoneIds(orders),
-	);
+	const [pickedZoneIds, setPickedZoneIds] = useState<Record<number, number | undefined>>({});
 	const [isSending, setIsSending] = useState(false);
 	const zonesQuery = useQuery({
 		...trpc.order.getDeliveryAddressZones.queryOptions(),
 		staleTime: 1000 * 60 * 60 * 24,
 	});
+	const batchItems = orders
+		.filter((order) => order.address.trim().length >= 4)
+		.slice(0, 30)
+		.map((order) => ({
+			address: order.address.trim(),
+			customerPhone: order.customerPhone,
+			orderId: order.id,
+		}));
+	const batchResolveQuery = useQuery({
+		...trpc.order.resolveZonesBatch.queryOptions({ items: batchItems }),
+		enabled: batchItems.length > 0,
+		retry: false,
+		staleTime: 1000 * 60 * 10,
+	});
 	const shipOrder = useMutation(trpc.order.shipOrder.mutationOptions());
+
+	const resolutionByOrderId = new Map(
+		(batchResolveQuery.data?.results ?? []).map((row) => [row.orderId, row.resolution]),
+	);
+	const effectiveZoneId = (order: BatchShipOrder): number | undefined => {
+		const picked = pickedZoneIds[order.id];
+		if (picked !== undefined) {
+			return picked;
+		}
+		if (order.addressZoneId !== undefined) {
+			return order.addressZoneId;
+		}
+		const res = resolutionByOrderId.get(order.id);
+		return res?.lane === "GREEN" && res.recommendedZoneId !== null
+			? res.recommendedZoneId
+			: undefined;
+	};
+	const laneCounts = {
+		GREEN: [...resolutionByOrderId.values()].filter((r) => r.lane === "GREEN").length,
+		RED: [...resolutionByOrderId.values()].filter((r) => r.lane === "RED").length,
+		YELLOW: [...resolutionByOrderId.values()].filter((r) => r.lane === "YELLOW").length,
+	};
 
 	const zones = zonesQuery.data ?? [];
 	const zonesReady = zonesQuery.isSuccess && zones.length > 0;
 	const canSubmit =
 		zonesReady &&
 		orders.length > 0 &&
-		orders.every((order) => zones.some((zone) => zone.id === draftZoneIds[order.id])) &&
+		orders.every((order) => zones.some((zone) => zone.id === effectiveZoneId(order))) &&
 		!isSending;
 
 	const sendWithRetry = async (orderId: number, addressZoneId: number) => {
@@ -88,7 +120,7 @@ function BatchShipOrderDialogContent({
 		const failed: BatchShipResult["failed"] = [];
 
 		for (const order of orders) {
-			const addressZoneId = draftZoneIds[order.id];
+			const addressZoneId = effectiveZoneId(order);
 			if (addressZoneId === undefined) {
 				continue;
 			}
@@ -115,57 +147,63 @@ function BatchShipOrderDialogContent({
 			</DialogHeader>
 
 			<div className="space-y-4 p-4 sm:p-6">
-				{zonesQuery.isLoading ? (
-					<output className="text-muted-foreground flex items-center text-sm">
-						<Loader2 aria-hidden="true" className="mr-2 h-4 w-4 animate-spin" />
-						Хүргэлтийн бүсүүдийг уншиж байна...
-					</output>
-				) : null}
-				{zonesQuery.isError ? (
-					<div
-						className="text-destructive flex items-center justify-between gap-3 text-sm"
-						role="alert"
-					>
-						<span>Хүргэлтийн бүсүүдийг уншиж чадсангүй.</span>
-						<Button
-							onClick={() => void zonesQuery.refetch()}
-							size="sm"
-							type="button"
-							variant="outline"
-						>
-							Дахин оролдох
-						</Button>
+				<ZonesQueryNotice
+					isEmpty={zonesQuery.isSuccess && zones.length === 0}
+					isError={zonesQuery.isError}
+					isLoading={zonesQuery.isLoading}
+					onRetry={() => void zonesQuery.refetch()}
+				/>
+
+				{batchResolveQuery.isSuccess && resolutionByOrderId.size > 0 ? (
+					<div className="border-border bg-muted/50 flex flex-wrap items-center gap-3 border px-3 py-2 text-xs font-medium">
+						<span className="text-emerald-700 dark:text-emerald-400">
+							GREEN {laneCounts.GREEN} авто
+						</span>
+						<span className="text-amber-700 dark:text-amber-400">
+							YELLOW {laneCounts.YELLOW} сонгох
+						</span>
+						<span className="text-destructive">RED {laneCounts.RED} шалгах</span>
 					</div>
-				) : null}
-				{zonesQuery.isSuccess && zones.length === 0 ? (
-					<p className="text-destructive text-sm" role="alert">
-						Одоогоор хүргэлтийн бүс алга байна.
-					</p>
 				) : null}
 
-				{orders.map((order) => (
-					<div className="border-border bg-background space-y-3 border p-4" key={order.id}>
-						<div>
-							<p className="font-heading font-black">#{order.orderNumber}</p>
-							<p className="text-muted-foreground mt-1 text-sm">
-								{order.address || "Хаяг оруулаагүй"}
-							</p>
+				{orders.map((order) => {
+					const zoneValue = effectiveZoneId(order);
+					return (
+						<div className="border-border bg-background space-y-3 border p-4" key={order.id}>
+							<div>
+								<p className="font-heading font-black">#{order.orderNumber}</p>
+								<p className="text-muted-foreground mt-1 text-sm">
+									{order.address || "Хаяг оруулаагүй"}
+								</p>
+							</div>
+							<ZoneSuggestionPanel
+								compact
+								isLoading={batchResolveQuery.isLoading}
+								onSelectZone={(addressZoneId) =>
+									setPickedZoneIds((current) => ({
+										...current,
+										[order.id]: addressZoneId,
+									}))
+								}
+								resolution={resolutionByOrderId.get(order.id)}
+								selectedZoneId={zoneValue}
+							/>
+							<DeliveryZoneSelect
+								disabled={!zonesReady || isSending}
+								id={`batch-order-${order.id}-delivery-zone`}
+								label={`#${order.orderNumber} хүргэлтийн бүс`}
+								onValueChange={(addressZoneId) =>
+									setPickedZoneIds((current) => ({
+										...current,
+										[order.id]: addressZoneId,
+									}))
+								}
+								value={zoneValue}
+								zones={zones}
+							/>
 						</div>
-						<DeliveryZoneSelect
-							disabled={!zonesReady || isSending}
-							id={`batch-order-${order.id}-delivery-zone`}
-							label={`#${order.orderNumber} хүргэлтийн бүс`}
-							onValueChange={(addressZoneId) =>
-								setDraftZoneIds((current) => ({
-									...current,
-									[order.id]: addressZoneId,
-								}))
-							}
-							value={draftZoneIds[order.id]}
-							zones={zones}
-						/>
-					</div>
-				))}
+					);
+				})}
 			</div>
 
 			<DialogFooter className="px-4 py-3 sm:px-6" position="static">

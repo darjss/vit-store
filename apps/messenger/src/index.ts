@@ -1,3 +1,4 @@
+import { resolveZoneInputSchema, resolveZonesBatchInputSchema } from "@vit/shared";
 import { getAgentByName } from "agents";
 import * as v from "valibot";
 import type { Admin } from "./admin/admin";
@@ -9,6 +10,50 @@ import { errorFields, logError } from "./log";
 const bearerOk = (request: Request, env: Env): boolean =>
 	request.headers.get("authorization") === `Bearer ${env.ADMIN_TOKEN ?? ""}` &&
 	env.ADMIN_TOKEN !== undefined;
+
+const botOrAdminOk = (request: Request, env: Env): boolean => {
+	if (bearerOk(request, env)) {
+		return true;
+	}
+	const botToken = env.ADMIN_BOT_TOKEN;
+	return (
+		botToken !== undefined &&
+		botToken !== "" &&
+		request.headers.get("x-admin-bot-token") === botToken
+	);
+};
+
+const primaryAdminDo = (env: Env) =>
+	getAgentByName<Env, Admin>(
+		env.Admin,
+		`telegram:${env.TELEGRAM_ADMIN_CHAT_ID?.trim() || "default"}`,
+	);
+
+const adminResolveZone = async (request: Request, env: Env, url: URL): Promise<Response> => {
+	if (!botOrAdminOk(request, env)) {
+		return new Response("unauthorized", { status: 401 });
+	}
+	if (request.method !== "POST") {
+		return new Response("method not allowed", { status: 405 });
+	}
+	const body = await request.json().catch(() => null);
+	const admin = await primaryAdminDo(env);
+	if (url.pathname === "/admin/resolve-zone") {
+		const parsed = v.safeParse(resolveZoneInputSchema, body);
+		if (!parsed.success) {
+			return new Response("bad request", { status: 400 });
+		}
+		return Response.json(await admin.resolveAddressZone(parsed.output));
+	}
+	if (url.pathname === "/admin/resolve-zones-batch") {
+		const parsed = v.safeParse(resolveZonesBatchInputSchema, body);
+		if (!parsed.success) {
+			return new Response("bad request", { status: 400 });
+		}
+		return Response.json(await admin.resolveAddressZonesBatch(parsed.output.items));
+	}
+	return new Response("not found", { status: 404 });
+};
 
 // Telegram sends the webhook secret verbatim in this header; compare exactly.
 const telegramSecretOk = (request: Request, env: Env): boolean => {
@@ -108,6 +153,23 @@ const adminBridge = async (request: Request, env: Env, url: URL): Promise<Respon
 	return new Response("not found", { status: 404 });
 };
 
+const dispatchAdminRoute = (request: Request, env: Env, url: URL): Promise<Response> | null => {
+	if (url.pathname.startsWith("/admin/conversations")) {
+		return adminRoute(request, env, url);
+	}
+	if (url.pathname.startsWith("/admin/bridge/")) {
+		return adminBridge(request, env, url);
+	}
+	if (url.pathname.startsWith("/admin/resolve-zone")) {
+		return adminResolveZone(request, env, url);
+	}
+	const telegramTranscript = /^\/admin\/telegram\/([^/]+)\/transcript$/.exec(url.pathname);
+	if (request.method === "GET" && telegramTranscript !== null) {
+		return adminTelegramTranscript(request, env, telegramTranscript[1] ?? "");
+	}
+	return null;
+};
+
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
@@ -124,15 +186,9 @@ export default {
 		if (url.pathname === "/courier" || url.pathname === "/courier/action") {
 			return handleCourierRoute(request, env, url);
 		}
-		if (url.pathname.startsWith("/admin/conversations")) {
-			return adminRoute(request, env, url);
-		}
-		if (url.pathname.startsWith("/admin/bridge/")) {
-			return adminBridge(request, env, url);
-		}
-		const telegramTranscript = /^\/admin\/telegram\/([^/]+)\/transcript$/.exec(url.pathname);
-		if (request.method === "GET" && telegramTranscript !== null) {
-			return adminTelegramTranscript(request, env, telegramTranscript[1] ?? "");
+		const adminResponse = dispatchAdminRoute(request, env, url);
+		if (adminResponse !== null) {
+			return adminResponse;
 		}
 		return new Response("not found", { status: 404 });
 	},
