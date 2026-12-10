@@ -287,14 +287,27 @@ export class Ingress extends Agent<Env> {
 				push(row);
 			}
 		}
-		const pattern = `%${trimmed.toLowerCase()}%`;
-		const matches = this.sql<{ customer_name: string | null; last_at: number; thread_id: string }>`
-			SELECT thread_id, customer_name, last_at FROM threads
-			WHERE LOWER(COALESCE(customer_name, '')) LIKE ${pattern} OR thread_id LIKE ${pattern}
-			ORDER BY last_at DESC
-			LIMIT 5`;
-		for (const row of matches) {
-			push(row);
+		const needle = trimmed.toLowerCase();
+		const handoffs = this.sql<{ at: number; customer_name: string; thread_id: string }>`
+			SELECT thread_id, customer_name, at FROM active_handoffs ORDER BY at DESC LIMIT 100`;
+		for (const row of handoffs) {
+			if (
+				row.customer_name.toLowerCase().includes(needle) ||
+				row.thread_id.toLowerCase().includes(needle)
+			) {
+				push({ customer_name: row.customer_name, last_at: row.at, thread_id: row.thread_id });
+			}
+		}
+		const recent = this.sql<{ customer_name: string | null; last_at: number; thread_id: string }>`
+			SELECT thread_id, customer_name, last_at FROM threads ORDER BY last_at DESC LIMIT 500`;
+		for (const row of recent) {
+			if (results.length >= 5) {
+				break;
+			}
+			const name = (row.customer_name ?? "").toLowerCase();
+			if (name.includes(needle) || row.thread_id.toLowerCase().includes(needle)) {
+				push(row);
+			}
 		}
 		return results.slice(0, 5);
 	}

@@ -293,6 +293,7 @@ export class Conversation extends Agent<Env> {
 			})),
 			paused_until: compatPausedUntil(control),
 			payments: this.store.allPayments(),
+			recentCustomerMessages: this.store.recentCustomerTexts(10).reverse(),
 		};
 	}
 
@@ -323,28 +324,36 @@ export class Conversation extends Agent<Env> {
 		if (!this.store.within23h(now)) {
 			return { ok: false as const, reason: "outside_23h" as const };
 		}
-		const key = `tg_reply:${now}`;
-		await this.io().sendPart(key, { message });
-		this.store.appendHumanReply(key, message, now);
 		const current = this.store.controlState(now);
-		const event =
+		const preSend = transition(current, { at: now, kind: "human_replied" }, now);
+		// Claim human control before awaiting delivery so an in-flight bot turn
+		// cannot race and double-answer the customer.
+		this.store.setControlState(preSend.next);
+		const key = `tg_reply:${now}`;
+		try {
+			await this.io().sendPart(key, { message });
+		} catch (error) {
+			this.store.setControlState(current);
+			throw error;
+		}
+		this.store.appendHumanReply(key, message, now);
+		const finalTransition =
 			input.resumeBot === true
-				? ({ kind: "admin_return_to_bot" } as const)
-				: ({ at: now, kind: "human_replied" } as const);
-		const { effects, next } = transition(current, event, now);
-		this.store.setControlState(next);
-		this.applyIngressEffects(effects);
+				? transition(preSend.next, { kind: "admin_return_to_bot" }, now)
+				: preSend;
+		this.store.setControlState(finalTransition.next);
+		this.applyIngressEffects(finalTransition.effects);
 		this.clearHandoffInIngress();
-		if (current.state !== next.state) {
+		if (current.state !== finalTransition.next.state) {
 			log({
 				event: "control_transition",
 				from: current.state,
 				reason: input.resumeBot === true ? "admin_reply_resume" : "admin_reply",
 				thread: this.name ?? "",
-				to: next.state,
+				to: finalTransition.next.state,
 			});
 		}
-		return { control: next, ok: true as const };
+		return { control: finalTransition.next, ok: true as const };
 	}
 
 	async notifyOrderDelivered(input: {
