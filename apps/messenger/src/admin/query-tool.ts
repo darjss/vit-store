@@ -3,6 +3,7 @@ import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 import { tool } from "ai";
 import * as v from "valibot";
 import { type CodemodeJson, toCodemodeJson } from "./codemode-boundary";
+import type { ResolveZoneDeps } from "./delivery-zones";
 import { buildReadFns } from "./read-fns";
 
 // Max chars of tool result to keep in conversation history. Larger results are
@@ -37,10 +38,12 @@ export function buildAdminQueryTool({
 	botToken,
 	loader,
 	storeApiUrl,
+	zoneResolverDeps,
 }: {
 	botToken: string;
 	loader: WorkerLoader;
 	storeApiUrl: string;
+	zoneResolverDeps?: ResolveZoneDeps;
 }) {
 	return tool({
 		description:
@@ -51,7 +54,7 @@ export function buildAdminQueryTool({
 				loader,
 				timeout: 120_000,
 			});
-			const fns = buildReadFns({ botToken, storeApiUrl });
+			const fns = buildReadFns({ botToken, storeApiUrl, zoneResolverDeps });
 			console.log(`[bot.code] ${code.slice(0, 500)}`);
 			const result = await executor.execute(code, fns);
 			const cleanedResult = toCodemodeJson(result.result ?? null);
