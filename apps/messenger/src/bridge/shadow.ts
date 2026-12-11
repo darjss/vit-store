@@ -1,11 +1,11 @@
 import { createOpenAI } from "@ai-sdk/openai";
 import { Agent, getAgentByName } from "agents";
 import * as v from "valibot";
+import { isIgnoredConversation } from "../admit";
 import { normalizePhone, PHONE_RE } from "../cart";
 import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
-import { TSOGZOLMAA_CONVERSATION_ID } from "../ops";
 import { botClient, withTimeout } from "../store";
 import { createDraftOrder, draftCatalogTotal, draftMatchesQuote } from "./drafts";
 import {
@@ -371,7 +371,7 @@ export class OrderBridge extends Agent<Env> {
 		const watermarkMs = Date.parse(watermark);
 
 		const conversations = (await this.listChangedConversations(accountId, watermarkMs)).filter(
-			(c) => c.id !== TSOGZOLMAA_CONVERSATION_ID,
+			(c) => !isIgnoredConversation(c.id, c.participantName),
 		);
 		let checked = 0;
 		let extracted = 0;

@@ -2,8 +2,6 @@ import { mnt } from "./copy";
 import type { Env } from "./env";
 import { botClient, withTimeout } from "./store";
 
-export const TSOGZOLMAA_CONVERSATION_ID = "8150131448402413";
-
 const UB_OFFSET_MS = 8 * 60 * 60_000;
 const DIGEST_SLOTS: Array<{ hour: number; minute: number; slot: string }> = [
 	{ hour: 17, minute: 0, slot: "17:00" },
