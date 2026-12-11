@@ -64,40 +64,42 @@ export type ZernioMessageEvent = v.InferOutput<typeof zernioMessageEventSchema>;
 
 const envelopeSchema = v.looseObject({ event: v.optional(v.string()) });
 
-// Internal / non-customer accounts the bot and OrderBridge must never touch.
-export const IGNORED_PARTICIPANT_IDS = new Set([
-	"8150131448402413", // Tsogzolmaa Jigjidsuren
-	"3898116283618827", // Авиддарам Базаррагчаа
-	"28534670189519414", // Arivjihbileg Ohinoo
-	"29138959389067156", // Ти Юу Хүргэлт
-]);
-const IGNORED_PARTICIPANT_NAMES = new Set([
-	"arivjihbileg ohinoo",
-	"aviddaram bazarragchaa",
-	"tsogzolmaa jigjidsuren",
-	"tu delivery",
-	"авиддарам базаррагчаа",
-	"ти юу хүргэлт",
-]);
-
+// Internal / non-customer accounts the bot and OrderBridge must never touch,
+// configured via IGNORED_PARTICIPANT_IDS and IGNORED_PARTICIPANT_NAMES secrets.
 const normalizeName = (name: string | null | undefined): string =>
 	(name ?? "").trim().toLowerCase().replaceAll(/\s+/g, " ");
 
-export const isIgnoredConversation = (id: string, name?: string | null): boolean =>
-	IGNORED_PARTICIPANT_IDS.has(id) || IGNORED_PARTICIPANT_NAMES.has(normalizeName(name));
+const parseCsvSet = (raw: string | undefined, normalize?: (value: string) => string): Set<string> =>
+	new Set(
+		(raw ?? "")
+			.split(",")
+			.map((item) => (normalize ? normalize(item) : item.trim()))
+			.filter((item) => item.length > 0),
+	);
 
-const isIgnoredParticipant = (event: ZernioMessageEvent): boolean => {
+const ignoredLists = (env: Env) => ({
+	ids: parseCsvSet(env.IGNORED_PARTICIPANT_IDS),
+	names: parseCsvSet(env.IGNORED_PARTICIPANT_NAMES, normalizeName),
+});
+
+export const isIgnoredConversation = (env: Env, id: string, name?: string | null): boolean => {
+	const ignored = ignoredLists(env);
+	return ignored.ids.has(id) || ignored.names.has(normalizeName(name));
+};
+
+const isIgnoredParticipant = (env: Env, event: ZernioMessageEvent): boolean => {
+	const ignored = ignoredLists(env);
 	const ids = [
 		event.message.conversationId,
 		event.message.sender?.id,
 		event.conversation.participantId,
 		event.conversation.platformConversationId,
 	];
-	if (ids.some((id) => id !== undefined && IGNORED_PARTICIPANT_IDS.has(id))) {
+	if (ids.some((id) => id !== undefined && ignored.ids.has(id))) {
 		return true;
 	}
 	const names = [event.message.sender?.name, event.conversation.participantName];
-	return names.some((name) => IGNORED_PARTICIPANT_NAMES.has(normalizeName(name)));
+	return names.some((name) => ignored.names.has(normalizeName(name)));
 };
 
 // ─── Signature verification ─────────────────────────────────────────────────
@@ -209,7 +211,7 @@ export const admit = async (request: Request, env: Env, rawBody: string): Promis
 	) {
 		return { ok: false, response: new Response("ok", { status: 200 }) };
 	}
-	if (isIgnoredParticipant(event)) {
+	if (isIgnoredParticipant(env, event)) {
 		return { ok: false, response: new Response("ok", { status: 200 }) };
 	}
 

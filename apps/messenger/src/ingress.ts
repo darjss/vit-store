@@ -197,7 +197,7 @@ export class Ingress extends Agent<Env> {
 			WHERE last_at >= ${since} ORDER BY last_at DESC LIMIT 1000`;
 	}
 
-	// ─── Mom Ops: handoff registry, Tsogzolmaa dispatch & daily summary ──────
+	// ─── Admin Ops: handoff registry & daily summary ─────────────────────────
 
 	recordHandoff(input: {
 		customerName: string;
