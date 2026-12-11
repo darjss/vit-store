@@ -1,20 +1,8 @@
-import { isCountrysideAddress } from "./cart";
 import { mnt } from "./copy";
 import type { Env } from "./env";
-import { errorFields, log, logError } from "./log";
-import { squareImage } from "./render";
 import { botClient, withTimeout } from "./store";
-import { send, type ZernioSendBody } from "./zernio";
 
-export const PACKER_ACCOUNT_ID = "6abf80aecb476a6db0a17892";
 export const PACKER_CONVERSATION_ID = "REDACTED_PSID";
-// Only auto-dispatch orders created after our manual 01:11 UB batch on 2026-11-27.
-export const DISPATCH_CUTOVER_MS = Date.parse("2026-11-26T17:15:00Z");
-// Hold unpaid UB COD orders for 10 min before auto-dispatching to Packer
-// so immediate buyer edits/cancellations land before packing.
-const COD_DISPATCH_DELAY_MS = 10 * 60_000;
-// For 2026-11-27 delivery, #1-#6 were already sent to Packer manually at 01:06-01:11 UB.
-const SEEDED_SEQ_BY_DATE = new Map<string, number>([["2026-11-27", 6]]);
 
 const UB_OFFSET_MS = 8 * 60 * 60_000;
 const DIGEST_SLOTS: Array<{ hour: number; minute: number; slot: string }> = [
@@ -67,8 +55,6 @@ export const ubClock = (now = Date.now()) => {
 	};
 };
 
-export const seededSeqForDate = (ubDate: string): number => SEEDED_SEQ_BY_DATE.get(ubDate) ?? 0;
-
 export const dueDigestSlot = (now = Date.now()): string | undefined => {
 	const clock = ubClock(now);
 	const currentMin = clock.hour * 60 + clock.minute;
@@ -83,155 +69,6 @@ export const dueDigestSlot = (now = Date.now()): string | undefined => {
 
 const clip = (text: string, max: number) =>
 	text.length <= max ? text : `${text.slice(0, max - 1)}…`;
-
-const cleanProductName = (name: string): string =>
-	name
-		.replaceAll(/\s+/g, " ")
-		.replace(/^([A-Za-z0-9'’.-]+(?:\s+[A-Za-z0-9'’.-]+)?)[,\s]+\1\b[,\s]*/i, "$1, ")
-		.trim();
-
-export const shouldAutoDispatchOrder = (order: DispatchableOrder, now = Date.now()): boolean => {
-	if (order.status !== "pending") {
-		return false;
-	}
-	const createdMs =
-		order.createdAt instanceof Date ? order.createdAt.getTime() : Date.parse(order.createdAt);
-	if (!Number.isFinite(createdMs) || createdMs < DISPATCH_CUTOVER_MS) {
-		return false;
-	}
-	if (order.paymentStatus === "success") {
-		return true;
-	}
-	if (order.paymentProvider === "qpay") {
-		return false;
-	}
-	// Hold unpaid countryside orders until transfer clears; UB COD waits 10m for edits.
-	return !isCountrysideAddress(order.address) && now - createdMs >= COD_DISPATCH_DELAY_MS;
-};
-
-export const formatPackerOrderText = (order: DispatchableOrder, seq: number): string => {
-	const paid = order.paymentStatus === "success";
-	const payLabel = paid
-		? order.paymentProvider === "qpay"
-			? "✅ Төлбөр төлөгдсөн (QPay)"
-			: "✅ Төлбөр төлөгдсөн (шилжүүлэг)"
-		: "Хүргэлт дээр шилжүүлнэ (төлөгдөөгүй)";
-	const items = order.products.map(
-		(p) => `• ${cleanProductName(p.name)} — ${p.quantity}ш (${mnt(p.price * p.quantity)})`,
-	);
-	const cleanAddress = order.address.trim().replaceAll(/\n+/g, " / ");
-	const lines = [
-		`${seq}. №${order.orderNumber}`,
-		...items,
-		`Нийт: ${mnt(order.total)} · ${payLabel}`,
-		`Хаяг: ${cleanAddress}`,
-		`Утас: ${order.customerPhone}`,
-	];
-	const note = order.notes?.trim();
-	if (note) {
-		lines.push(`Тэмдэглэл: ${note}`);
-	}
-	return lines.join("\n");
-};
-
-export const buildPackerCardsTemplate = (
-	order: DispatchableOrder,
-): ZernioSendBody["template"] | undefined => {
-	if (order.products.length === 0) {
-		return undefined;
-	}
-	return {
-		elements: order.products.slice(0, 10).map((p) => ({
-			imageUrl: p.imageUrl ? squareImage(p.imageUrl) : undefined,
-			subtitle: clip(
-				p.quantity > 1
-					? `${p.quantity}ш × ${mnt(p.price)} = ${mnt(p.price * p.quantity)}`
-					: `1ш · ${mnt(p.price)}`,
-				80,
-			),
-			title: clip(cleanProductName(p.name), 80),
-		})),
-		imageAspectRatio: "square",
-		type: "generic",
-	};
-};
-
-export const sendOrderToPacker = async (
-	env: Env,
-	order: DispatchableOrder,
-	seq: number,
-): Promise<boolean> => {
-	const text = formatPackerOrderText(order, seq);
-	const keyBase = `tsog_auto:${order.orderNumber}`;
-	try {
-		await send(
-			env,
-			PACKER_CONVERSATION_ID,
-			{ accountId: PACKER_ACCOUNT_ID, message: text },
-			`${keyBase}:text`,
-		);
-		const template = buildPackerCardsTemplate(order);
-		if (template !== undefined) {
-			await send(
-				env,
-				PACKER_CONVERSATION_ID,
-				{ accountId: PACKER_ACCOUNT_ID, template },
-				`${keyBase}:cards`,
-			);
-		}
-		log({
-			event: "packer_dispatch",
-			order_number: order.orderNumber,
-			outcome: "sent",
-			seq,
-			total: order.total,
-		});
-		return true;
-	} catch (error) {
-		logError({
-			error: errorFields(error),
-			event: "packer_dispatch",
-			order_number: order.orderNumber,
-			outcome: "error",
-			seq,
-		});
-		return false;
-	}
-};
-
-export const sendPackerUpdate = async (
-	env: Env,
-	orderNumber: string,
-	seq: number,
-	detail: string,
-	keySuffix: string,
-): Promise<boolean> => {
-	const message = `#${seq} №${orderNumber} · ${detail}`;
-	try {
-		await send(
-			env,
-			PACKER_CONVERSATION_ID,
-			{ accountId: PACKER_ACCOUNT_ID, message },
-			`tsog_upd:${orderNumber}:${keySuffix}`,
-		);
-		log({
-			event: "packer_dispatch",
-			order_number: orderNumber,
-			outcome: "updated",
-			seq,
-		});
-		return true;
-	} catch (error) {
-		logError({
-			error: errorFields(error),
-			event: "packer_dispatch",
-			order_number: orderNumber,
-			outcome: "update_error",
-			seq,
-		});
-		return false;
-	}
-};
 
 const REASON_LABELS = new Map<string, string>([
 	["bot_failed", "Бот алдаа заасан"],
@@ -287,30 +124,10 @@ export const fetchTodayOrders = async (env: Env): Promise<Array<DispatchableOrde
 	return res.orders;
 };
 
-export const fetchPendingOrders = async (env: Env): Promise<Array<DispatchableOrder>> => {
-	const client = botClient(env);
-	if (client === undefined) {
-		return [];
-	}
-	const res = await client.order.getPaginatedOrders.query(
-		{
-			createdAfter: new Date(DISPATCH_CUTOVER_MS),
-			orderStatus: "pending",
-			page: 1,
-			pageSize: 50,
-		},
-		{ signal: withTimeout() },
-	);
-	return res.orders;
-};
-
 export const formatDailySummary = (input: {
-	dispatchedToday: number;
 	handoffs: Array<ActiveHandoffRow>;
-	lastPackerUpdate?: string;
 	now?: number;
 	orders: Array<DispatchableOrder>;
-	unsentPending: number;
 }): string => {
 	const clock = ubClock(input.now);
 	const totalValue = input.orders.reduce((s, o) => s + o.total, 0);
@@ -324,13 +141,7 @@ export const formatDailySummary = (input: {
 		`• Нийт: ${input.orders.length} захиалга · ${mnt(totalValue)}`,
 		`• Төлөгдсөн: ${paidOrders.length} (${mnt(paidValue)}) · Хүргэлт дээр: ${codCount} (${mnt(codValue)})`,
 		"",
-		"🚚 Савлагч",
-		`• Өнөөдөр илгээсэн: ${input.dispatchedToday} · Илгээгүй бэлэн: ${input.unsentPending}`,
 	];
-	if (input.lastPackerUpdate) {
-		lines.push(`• Сүүлийн мэдээ: ${input.lastPackerUpdate}`);
-	}
-	lines.push("");
 	if (input.handoffs.length === 0) {
 		lines.push("✅ Ээжийн хариу хүлээж байгаа хүн алга.");
 	} else {
@@ -346,9 +157,4 @@ export const formatDailySummary = (input: {
 	return lines.join("\n");
 };
 
-export const SUMMARY_INLINE_BUTTONS = [
-	[
-		{ callback_data: "ops_dispatch", text: "📤 Илгээгүйг Савлагч руу илгээх" },
-		{ callback_data: "ops_refresh", text: "🔄 Шинэчлэх" },
-	],
-];
+export const SUMMARY_INLINE_BUTTONS = [[{ callback_data: "ops_refresh", text: "🔄 Шинэчлэх" }]];

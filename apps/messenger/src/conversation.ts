@@ -181,13 +181,6 @@ export class Conversation extends Agent<Env> {
 			},
 			store: this.store,
 			thread: this.name ?? "",
-			triggerOrderDispatch: (orderNumber) => {
-				this.ctx.waitUntil(
-					getAgentByName(this.env.Ingress, "default")
-						.then((ingress) => ingress.dispatchOrderByNumber(orderNumber))
-						.catch(() => {}),
-				);
-			},
 		});
 		return this.ioCache;
 	}

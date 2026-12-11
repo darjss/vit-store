@@ -7,35 +7,21 @@ import type { Conversation } from "./conversation";
 import { type InboundItem, normalizeInboundItem } from "./conversation";
 import type { Env } from "./env";
 import { zernioBaseUrl } from "./env";
-import { errorFields, log, logError } from "./log";
+import { log } from "./log";
 import {
 	type ActiveHandoffRow,
 	type DispatchableOrder,
 	dueDigestSlot,
-	fetchPendingOrders,
 	fetchTodayOrders,
 	formatDailySummary,
-	seededSeqForDate,
-	sendOrderToPacker,
-	shouldAutoDispatchOrder,
 	SUMMARY_INLINE_BUTTONS,
-	ubClock,
 } from "./ops";
 import { sendTelegramOpsNote } from "./telegram";
 import { typing } from "./zernio";
 
-const PACKER_DELIVERY_RE = /\b(ugsun|ugchihsun|hurg|hurge)\b|өгсөн|хүргэсэн/i;
-
 export type ResolvedThread = {
 	customerName?: string;
 	threadId?: string;
-};
-
-export type DispatchInfo = {
-	dispatched: boolean;
-	dispatchedAt?: number;
-	seq?: number;
-	ubDate?: string;
 };
 
 // Chat SDK Message -> plain serializable item for the Conversation DO. `raw`
@@ -54,7 +40,6 @@ const toEvent = (message: Message): InboundItem =>
 // to the Zernio adapter so Chat SDK burst handling runs unchanged.
 export class Ingress extends Agent<Env> {
 	private bot?: Chat<{ zernio: ReturnType<typeof createZernioAdapter> }>;
-	private readonly dispatching = new Set<string>();
 
 	onStart() {
 		const zernio = createZernioAdapter({
@@ -156,9 +141,6 @@ export class Ingress extends Agent<Env> {
 		const raw = await request.text();
 		const admission = await admit(request, this.env, raw);
 		if (!admission.ok) {
-			if (admission.kind === "packer") {
-				this.ctx.waitUntil(this.handlePackerEvent(admission.event));
-			}
 			return admission.response;
 		}
 		const { conversationId, event, threadId } = admission;
@@ -360,21 +342,6 @@ export class Ingress extends Agent<Env> {
 		return undefined;
 	}
 
-	getDispatchInfo(orderNumber: string): DispatchInfo {
-		const row = this.sql<{ dispatched_at: number; seq: number; ub_date: string }>`
-			SELECT seq, ub_date, dispatched_at FROM dispatched_orders
-			WHERE order_number = ${orderNumber} LIMIT 1`[0];
-		if (row === undefined) {
-			return { dispatched: false };
-		}
-		return {
-			dispatched: true,
-			dispatchedAt: row.dispatched_at,
-			seq: row.seq,
-			ubDate: row.ub_date,
-		};
-	}
-
 	listDispatchedByDate(ubDate: string): Array<{
 		dispatchedAt: number;
 		orderNumber: string;
@@ -446,69 +413,20 @@ export class Ingress extends Agent<Env> {
 			VALUES (${input.orderNumber}, ${input.ubDate}, ${input.seq}, ${input.total}, 0, ${Date.now()})`;
 	}
 
-	async dispatchOrderByNumber(orderNumber: string): Promise<{ dispatched: boolean; seq?: number }> {
-		if (this.isDispatched(orderNumber) || this.dispatching.has(orderNumber)) {
-			return { dispatched: false };
-		}
-		const pending = await fetchPendingOrders(this.env);
-		const order = pending.find((o) => o.orderNumber === orderNumber);
-		if (order === undefined || !shouldAutoDispatchOrder(order)) {
-			return { dispatched: false };
-		}
-		const seq = await this.dispatchOne(order);
-		return seq === undefined ? { dispatched: false } : { dispatched: true, seq };
-	}
-
-	async dispatchPendingOrders(): Promise<{ dispatched: number; failed: number }> {
-		const pending = await fetchPendingOrders(this.env);
-		const ready = pending
-			.filter((o) => shouldAutoDispatchOrder(o) && !this.isDispatched(o.orderNumber))
-			.reverse();
-		let dispatched = 0;
-		let failed = 0;
-		for (const order of ready) {
-			const seq = await this.dispatchOne(order);
-			if (seq !== undefined) {
-				dispatched += 1;
-			} else {
-				failed += 1;
-			}
-		}
-		return { dispatched, failed };
-	}
-
 	async buildDailySummary(): Promise<string> {
 		const now = Date.now();
-		const ubDate = ubClock(now).date;
-		const [orders, pending] = await Promise.all([
-			fetchTodayOrders(this.env).catch((): Array<DispatchableOrder> => []),
-			fetchPendingOrders(this.env).catch((): Array<DispatchableOrder> => []),
-		]);
-		const dispatchedRow = this.sql<{ count: number }>`
-			SELECT COUNT(*) AS count FROM dispatched_orders WHERE ub_date = ${ubDate}`[0];
-		const dispatchedToday = (dispatchedRow?.count ?? 0) + seededSeqForDate(ubDate);
-		const unsentPending = pending.filter(
-			(o) => shouldAutoDispatchOrder(o) && !this.isDispatched(o.orderNumber),
-		).length;
+		const orders = await fetchTodayOrders(this.env).catch((): Array<DispatchableOrder> => []);
 		const handoffs = this.sql<ActiveHandoffRow>`
 			SELECT thread_id, customer_name, reason, summary, at FROM active_handoffs
 			ORDER BY at ASC`;
 		return formatDailySummary({
-			dispatchedToday,
 			handoffs,
-			lastPackerUpdate: this.getOpsMeta("last_packer_update"),
 			now,
 			orders,
-			unsentPending,
 		});
 	}
 
 	async opsTick(): Promise<void> {
-		try {
-			await this.dispatchPendingOrders();
-		} catch (error) {
-			logError({ error: errorFields(error), event: "error", where: "ops_dispatch" });
-		}
 		const slot = dueDigestSlot();
 		if (slot === undefined || this.getOpsMeta("last_digest_slot") === slot) {
 			return;
@@ -523,77 +441,6 @@ export class Ingress extends Agent<Env> {
 		if (sent?.ok) {
 			this.setOpsMeta("last_digest_slot", slot);
 		}
-	}
-
-	private async dispatchOne(order: DispatchableOrder): Promise<number | undefined> {
-		if (this.isDispatched(order.orderNumber) || this.dispatching.has(order.orderNumber)) {
-			return undefined;
-		}
-		this.dispatching.add(order.orderNumber);
-		try {
-			const now = Date.now();
-			const ubDate = ubClock(now).date;
-			const seq = this.nextSeqForDate(ubDate);
-			const ok = await sendOrderToPacker(this.env, order, seq);
-			if (!ok) {
-				await this.notifyDispatchErrorOnce(order.orderNumber);
-				return undefined;
-			}
-			void this.sql`
-				INSERT OR IGNORE INTO dispatched_orders (order_number, ub_date, seq, total, paid, dispatched_at)
-				VALUES (${order.orderNumber}, ${ubDate}, ${seq}, ${order.total}, ${order.paymentStatus === "success" ? 1 : 0}, ${now})`;
-			return seq;
-		} finally {
-			this.dispatching.delete(order.orderNumber);
-		}
-	}
-
-	private async notifyDispatchErrorOnce(orderNumber: string): Promise<void> {
-		const now = Date.now();
-		const lastAt = Number(this.getOpsMeta("dispatch_err_last_at") ?? "0");
-		if (Number.isFinite(lastAt) && lastAt > 0 && now - lastAt < 2 * 60 * 60_000) {
-			return;
-		}
-		const res = await sendTelegramOpsNote(
-			this.env,
-			`⚠️ Савлагч руу захиалга автоматаар илгээгдсэнгүй (№${orderNumber} г.м., 24ц мессежийн цонх хаагдсан байж магадгүй). Савлагчаас мессеж бичүүлээд "Илгээгүйг явуулах" товчоо дарна уу.`,
-		).catch(() => undefined);
-		if (res?.ok) {
-			this.setOpsMeta("dispatch_err_last_at", String(now));
-		}
-	}
-
-	private async handlePackerEvent(event: ZernioMessageEvent): Promise<void> {
-		const seenKey = `packer_ev:${event.id}`;
-		if (this.getOpsMeta(seenKey) !== undefined) {
-			return;
-		}
-		this.setOpsMeta(seenKey, String(Date.now()));
-		const text = event.message.text?.trim() ?? "";
-		const photoUrl = (event.message.attachments ?? []).find(
-			(a) => a.type === "image" && a.url,
-		)?.url;
-		if (text.length === 0 && !photoUrl) {
-			return;
-		}
-		const time = ubClock().time;
-		const isDelivery = PACKER_DELIVERY_RE.test(text);
-		if (isDelivery && text.length > 0) {
-			this.setOpsMeta("last_packer_update", `"${text.slice(0, 80)}" (${time})`);
-		}
-	}
-
-	private isDispatched(orderNumber: string): boolean {
-		return (
-			this.sql<{ order_number: string }>`
-				SELECT order_number FROM dispatched_orders WHERE order_number = ${orderNumber}`.length > 0
-		);
-	}
-
-	private nextSeqForDate(ubDate: string): number {
-		const row = this.sql<{ max: number }>`
-			SELECT COALESCE(MAX(seq), 0) AS max FROM dispatched_orders WHERE ub_date = ${ubDate}`[0];
-		return Math.max(row?.max ?? 0, seededSeqForDate(ubDate)) + 1;
 	}
 
 	private threadCustomerName(threadId: string): string | undefined {

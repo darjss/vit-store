@@ -121,14 +121,6 @@ export type LogEvent =
 			total?: number;
 	  }
 	| {
-			error?: { message: string; name: string };
-			event: "packer_dispatch";
-			order_number: string;
-			outcome: "error" | "sent" | "update_error" | "updated";
-			seq: number;
-			total?: number;
-	  }
-	| {
 			ad_id?: string;
 			event: "inbound";
 			event_id: string;
