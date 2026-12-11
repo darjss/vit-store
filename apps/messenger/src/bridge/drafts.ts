@@ -34,9 +34,7 @@ const draftOrderNotes = (draft: CapturedDraft, catalogTotal: number): string | u
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 };
 
-// Creates the DB order for a hand-closed draft. Mom already forwards these to
-// Packer herself, so the order is recorded as dispatched with seq 0 and the
-// ops cron never sends it a second time.
+// Creates the DB order for a hand-closed draft and records it with seq 0.
 export const createDraftOrder = async (
 	env: Env,
 	draft: CapturedDraft,

@@ -272,11 +272,10 @@ const downloadPhoto = async (
 	}
 };
 
-// Polls Mom's Facebook page on a 5-minute cron and runs extractOrders over chats
-// she answered by hand. Each fresh order becomes a draft. Drafts whose catalog
-// total matches Mom's quote go straight into the DB, recorded as already sent to
-// Packer because Mom forwards those herself. The rest wait in /courier. No
-// customer is ever messaged from here.
+// Polls the Facebook page on a 5-minute cron and runs extractOrders over chats
+// answered by hand. Each fresh order becomes a draft; drafts whose catalog
+// total matches the quoted total go straight into the DB, and the rest wait in
+// /courier. No customer is ever messaged from here.
 export class OrderBridge extends Agent<Env> {
 	private catalogCache?: { at: number; products: Array<CatalogProduct> };
 
@@ -371,7 +370,7 @@ export class OrderBridge extends Agent<Env> {
 		const watermarkMs = Date.parse(watermark);
 
 		const conversations = (await this.listChangedConversations(accountId, watermarkMs)).filter(
-			(c) => !isIgnoredConversation(c.id, c.participantName),
+			(c) => !isIgnoredConversation(this.env, c.id, c.participantName),
 		);
 		let checked = 0;
 		let extracted = 0;
