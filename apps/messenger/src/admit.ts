@@ -64,17 +64,31 @@ export type ZernioMessageEvent = v.InferOutput<typeof zernioMessageEventSchema>;
 
 const envelopeSchema = v.looseObject({ event: v.optional(v.string()) });
 
-// Internal / non-customer accounts the bot must never answer.
-const IGNORED_PARTICIPANT_IDS = new Set([
+// Internal / non-customer accounts the bot and OrderBridge must never touch.
+export const IGNORED_PARTICIPANT_IDS = new Set([
 	"8150131448402413", // Tsogzolmaa Jigjidsuren
+	"3898116283618827", // Авиддарам Базаррагчаа
+	"28534670189519414", // Arivjihbileg Ohinoo
+	"29138959389067156", // Ти Юу Хүргэлт
 ]);
-const IGNORED_PARTICIPANT_NAMES = new Set(["aviddaram bazarragchaa", "tsogzolmaa jigjidsuren"]);
+const IGNORED_PARTICIPANT_NAMES = new Set([
+	"arivjihbileg ohinoo",
+	"aviddaram bazarragchaa",
+	"tsogzolmaa jigjidsuren",
+	"tu delivery",
+	"авиддарам базаррагчаа",
+	"ти юу хүргэлт",
+]);
 
 const normalizeName = (name: string | null | undefined): string =>
 	(name ?? "").trim().toLowerCase().replaceAll(/\s+/g, " ");
 
+export const isIgnoredConversation = (id: string, name?: string | null): boolean =>
+	IGNORED_PARTICIPANT_IDS.has(id) || IGNORED_PARTICIPANT_NAMES.has(normalizeName(name));
+
 const isIgnoredParticipant = (event: ZernioMessageEvent): boolean => {
 	const ids = [
+		event.message.conversationId,
 		event.message.sender?.id,
 		event.conversation.participantId,
 		event.conversation.platformConversationId,
