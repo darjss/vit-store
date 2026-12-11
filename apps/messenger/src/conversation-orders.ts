@@ -1,12 +1,10 @@
-import { getAgentByName } from "agents";
-
 import { isCountrysideAddress, normalizePhone, PHONE_RE } from "./cart";
 import type { ConversationIO } from "./conversation-io";
 import { PAYMENT_DEADLINE_MS } from "./conversation-payments";
 import type { Payment } from "./conversation-store";
 import { cardTitle, MESSENGER_BANK_TRANSFER, mnt } from "./copy";
 import { log } from "./log";
-import { type DispatchableOrder, sendPackerUpdate, ubClock } from "./ops";
+import type { DispatchableOrder } from "./ops";
 import { botClient, storeClient, withTimeout } from "./store";
 import { sendTelegramOpsNote } from "./telegram";
 
@@ -27,13 +25,6 @@ export type ModifyOrderResult = {
 };
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60_000;
-
-type DispatchInfo = {
-	dispatched: boolean;
-	dispatchedAt?: number;
-	seq?: number;
-	ubDate?: string;
-};
 
 const findTargetOrder = async (
 	io: ConversationIO,
@@ -68,15 +59,6 @@ const findTargetOrder = async (
 	return match === undefined ? undefined : { dbOrder: match, localPayment };
 };
 
-const getDispatchInfo = async (io: ConversationIO, orderNumber: string): Promise<DispatchInfo> => {
-	try {
-		const ingress = await getAgentByName(io.env.Ingress, "default");
-		return await ingress.getDispatchInfo(orderNumber);
-	} catch {
-		return { dispatched: false };
-	}
-};
-
 const canAutoMutateItems = (
 	dbOrder: DispatchableOrder,
 	localPayment: Payment | undefined,
@@ -92,8 +74,6 @@ const canAutoMutateItems = (
 	) {
 		return { ok: false, reason: "paid_requires_admin" };
 	}
-	// Unpaid orders change at any hour, even after dispatch: Tsogzolmaa gets a
-	// #seq correction, and nobody has to relay it by hand.
 	return { ok: true };
 };
 
@@ -134,7 +114,6 @@ const buildHeaderPatch = (
 const handleUpdateDelivery = async (
 	io: ConversationIO,
 	dbOrder: DispatchableOrder,
-	dispatch: DispatchInfo,
 	input: ModifyOrderInput,
 ): Promise<ModifyOrderResult> => {
 	if (dbOrder.status !== "pending" && dbOrder.status !== "created") {
@@ -151,15 +130,6 @@ const handleUpdateDelivery = async (
 		note: input.note?.trim(),
 		phone: built.patch.customerPhone,
 	});
-	if (dispatch.dispatched && dispatch.seq !== undefined) {
-		await sendPackerUpdate(
-			io.env,
-			dbOrder.orderNumber,
-			dispatch.seq,
-			built.summaryParts.join(" · "),
-			`note_${Date.now()}`,
-		);
-	}
 	return { applied: true, orderNumber: dbOrder.orderNumber };
 };
 
@@ -167,7 +137,6 @@ const handleCancelOrder = async (
 	io: ConversationIO,
 	dbOrder: DispatchableOrder,
 	localPayment: Payment | undefined,
-	dispatch: DispatchInfo,
 ): Promise<ModifyOrderResult> => {
 	const guard = canAutoMutateItems(dbOrder, localPayment);
 	if (!guard.ok) {
@@ -184,19 +153,10 @@ const handleCancelOrder = async (
 	if (localPayment !== undefined) {
 		io.store.markPaymentStatus(localPayment.paymentNumber, "cancelled");
 	}
-	if (dispatch.dispatched && dispatch.seq !== undefined) {
-		await sendPackerUpdate(
-			io.env,
-			dbOrder.orderNumber,
-			dispatch.seq,
-			"ЦУЦАЛСАН, хүргэхгүй (харилцагч цуцаллаа). Хүргэлтэд гарсан бол буцаагаарай.",
-			"cancel",
-		);
-		await sendTelegramOpsNote(
-			io.env,
-			`🗑 #${dispatch.seq} №${dbOrder.orderNumber} автоматаар цуцлагдлаа (${mnt(dbOrder.total)} · ${dbOrder.customerPhone}). Цогзолмаа руу мэдэгдсэн.`,
-		).catch(() => {});
-	}
+	await sendTelegramOpsNote(
+		io.env,
+		`🗑 №${dbOrder.orderNumber} автоматаар цуцлагдлаа (${mnt(dbOrder.total)} · ${dbOrder.customerPhone}).`,
+	).catch(() => {});
 	return { applied: true, orderNumber: dbOrder.orderNumber };
 };
 
@@ -228,7 +188,6 @@ const handleSwapItems = async (
 	io: ConversationIO,
 	dbOrder: DispatchableOrder,
 	localPayment: Payment | undefined,
-	dispatch: DispatchInfo,
 	input: ModifyOrderInput,
 ): Promise<ModifyOrderResult> => {
 	const guard = canAutoMutateItems(dbOrder, localPayment);
@@ -283,31 +242,11 @@ const handleSwapItems = async (
 		total: newOrder.total,
 	});
 	io.recordOrderThread(newOrder.orderNumber, dbOrder.customerPhone);
-	if (dispatch.dispatched && dispatch.seq !== undefined) {
-		const ingress = await getAgentByName(io.env.Ingress, "default").catch(() => undefined);
-		if (ingress !== undefined) {
-			await ingress
-				.aliasDispatchedOrder({
-					orderNumber: newOrder.orderNumber,
-					seq: dispatch.seq,
-					total: newOrder.total,
-					ubDate: dispatch.ubDate ?? ubClock().date,
-				})
-				.catch(() => {});
-		}
-		const summary = resolved.map((r) => `${cardTitle(r.name)} ×${r.qty}`).join(", ");
-		await sendPackerUpdate(
-			io.env,
-			dbOrder.orderNumber,
-			dispatch.seq,
-			`ЗАСВАР (шинэ №${newOrder.orderNumber}): ${summary} · Шинэ дүн: ${mnt(newOrder.total)}`,
-			`swap_${newOrder.orderNumber}`,
-		);
-		await sendTelegramOpsNote(
-			io.env,
-			`✏️ #${dispatch.seq} №${dbOrder.orderNumber} → №${newOrder.orderNumber} бараа солигдлоо (${summary} · ${mnt(newOrder.total)}). Цогзолмаа руу мэдэгдсэн.`,
-		).catch(() => {});
-	}
+	const summary = resolved.map((r) => `${cardTitle(r.name)} ×${r.qty}`).join(", ");
+	await sendTelegramOpsNote(
+		io.env,
+		`✏️ №${dbOrder.orderNumber} → №${newOrder.orderNumber} бараа солигдлоо (${summary} · ${mnt(newOrder.total)}).`,
+	).catch(() => {});
 	return {
 		applied: true,
 		newOrderNumber: newOrder.orderNumber,
@@ -332,15 +271,14 @@ export const executeModifyOrder = async (
 		return { applied: false, reason: "order_not_found" };
 	}
 	const { dbOrder, localPayment } = found;
-	const dispatch = await getDispatchInfo(io, dbOrder.orderNumber);
 	let result: ModifyOrderResult;
 	try {
 		if (input.action === "update_delivery") {
-			result = await handleUpdateDelivery(io, dbOrder, dispatch, input);
+			result = await handleUpdateDelivery(io, dbOrder, input);
 		} else if (input.action === "cancel") {
-			result = await handleCancelOrder(io, dbOrder, localPayment, dispatch);
+			result = await handleCancelOrder(io, dbOrder, localPayment);
 		} else {
-			result = await handleSwapItems(io, dbOrder, localPayment, dispatch, input);
+			result = await handleSwapItems(io, dbOrder, localPayment, input);
 		}
 	} catch (error) {
 		result = {

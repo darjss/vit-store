@@ -144,7 +144,6 @@ const handlePaid = async (io: ConversationIO, row: Payment, status: string): Pro
 	const paidKey = `pay_${row.paymentNumber}:paid`;
 	io.store.markPaymentStatus(row.paymentNumber, "success");
 	await notifyMomPaidOnce(io, row);
-	io.triggerOrderDispatch(row.orderNumber);
 	// Past Meta's 23h window, mark skipped in outbox instead of failing with error 10.
 	if (!io.store.within23h()) {
 		io.store.markOutbox(paidKey);
@@ -539,7 +538,6 @@ const persistClaimOutcome = async (
 		io.store.markPaymentClaimed(row.paymentNumber, receipt);
 		io.store.markPaymentStatus(row.paymentNumber, "success");
 		io.store.markOutbox(`pay_${row.paymentNumber}:paid`);
-		io.triggerOrderDispatch(row.orderNumber);
 		return;
 	}
 	const store = storeClient(io.env);

@@ -321,7 +321,6 @@ const notifyOrderConfirmedInMessenger = async (env: Env, orderNumber: string): P
 	if (ingress === undefined) {
 		return;
 	}
-	await ingress.dispatchOrderByNumber(orderNumber).catch(() => {});
 	const threadId = await ingress.resolveOrderThread(orderNumber).catch(() => undefined);
 	if (threadId !== undefined) {
 		const conversation = await getAgentByName(env.Conversation, threadId);
@@ -451,17 +450,6 @@ const handleOpsCallback = async (
 			);
 		return true;
 	}
-	if (data === "ops_dispatch") {
-		const res = await ingress.dispatchPendingOrders();
-		const msg =
-			res.dispatched > 0
-				? `✅ Цогзолмаа руу ${res.dispatched} шинэ захиалга илгээлээ.`
-				: res.failed > 0
-					? `⚠️ ${res.failed} захиалга илгээгдсэнгүй (Цогзолмаагийн 24ц цонх шалгана уу).`
-					: "Илгээгүй шинэ захиалга алга байна.";
-		await api.sendMessage(chatId, msg, { link_preview_options: { is_disabled: true } });
-		return true;
-	}
 	return false;
 };
 
@@ -510,7 +498,7 @@ export const handleTelegramCallback = async (
 		return;
 	}
 	const previewAction = parseTelegramCallbackData(data).action;
-	if (previewAction === TELEGRAM_CALLBACK.SHIP_ALL || data === "ops_dispatch") {
+	if (previewAction === TELEGRAM_CALLBACK.SHIP_ALL) {
 		await api.answerCallbackQuery(query.id, { text: "Илгээж байна…" });
 	} else {
 		await api.answerCallbackQuery(query.id);
