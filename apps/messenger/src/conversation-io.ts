@@ -34,7 +34,6 @@ export type ConversationIO = {
 	store: ConversationStore;
 	tapLog(kind: string, outcome: string, paymentNumber?: string): void;
 	thread: string;
-	triggerOrderDispatch(orderNumber: string): void;
 };
 
 export const parseThreadId = (thread: string) => {
@@ -61,7 +60,6 @@ export const createConversationIO = (opts: {
 	recordOrderThread(orderNumber: string, phone?: string): void;
 	store: ConversationStore;
 	thread: string;
-	triggerOrderDispatch(orderNumber: string): void;
 }): ConversationIO => {
 	const { accountId, conversationId } = parseThreadId(opts.thread);
 	return {
@@ -107,6 +105,5 @@ export const createConversationIO = (opts: {
 			});
 		},
 		thread: opts.thread,
-		triggerOrderDispatch: opts.triggerOrderDispatch,
 	};
 };
