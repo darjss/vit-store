@@ -176,17 +176,20 @@ const zernioWebhook = async (request: Request, env: Env): Promise<Response> => {
 	return ingress.fetch(request);
 };
 
-const webhookRoutes = new Map([
+const webhookRoutes = new Map<
+	string,
+	(request: Request, env: Env, ctx: ExecutionContext) => Promise<Response>
+>([
 	["/khan-sms", khanSmsWebhook],
 	["/telegram/webhook", telegramWebhook],
 	["/zernio/webhook", zernioWebhook],
 ]);
 export default {
-	async fetch(request: Request, env: Env): Promise<Response> {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
 		const url = new URL(request.url);
 		const webhook = request.method === "POST" ? webhookRoutes.get(url.pathname) : undefined;
 		if (webhook !== undefined) {
-			return webhook(request, env);
+			return webhook(request, env, ctx);
 		}
 		if (request.method === "GET" && url.pathname === "/health") {
 			return Response.json({ ok: true, worker: "vit-store-messenger" });

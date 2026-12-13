@@ -7,7 +7,7 @@ import type { Conversation } from "./conversation";
 import { type InboundItem, normalizeInboundItem } from "./conversation";
 import type { Env } from "./env";
 import { zernioBaseUrl } from "./env";
-import { log } from "./log";
+import { errorFields, log, logError } from "./log";
 import {
 	type ActiveHandoffRow,
 	type DispatchableOrder,
@@ -21,7 +21,29 @@ import { typing } from "./zernio";
 
 export type ResolvedThread = {
 	customerName?: string;
+	platformConversationId?: string;
 	threadId?: string;
+};
+
+export type ResolvedPhoneConversation = {
+	accountId: string;
+	conversationId: string;
+	customerName?: string;
+	threadId: string;
+};
+
+const EIGHT_DIGIT_PHONE_RE = /(?<!\d)\d{8}(?!\d)/g;
+
+const parseThreadParts = (
+	threadId: string,
+): { accountId: string; conversationId: string } | null => {
+	const parts = threadId.split(":");
+	if (parts.length < 3 || parts[0] !== "zernio") {
+		return null;
+	}
+	const accountId = parts[1];
+	const conversationId = parts.slice(2).join(":");
+	return accountId && conversationId ? { accountId, conversationId } : null;
 };
 
 // Chat SDK Message -> plain serializable item for the Conversation DO. `raw`
@@ -89,12 +111,24 @@ export class Ingress extends Agent<Env> {
 				last_at INTEGER NOT NULL,
 				customer_name TEXT
 			)`;
-		const hasNameCol = this.sql<{
-			name: string;
-		}>`SELECT name FROM pragma_table_info('threads')`.some((c) => c.name === "customer_name");
-		if (!hasNameCol) {
+		const threadCols = new Set(
+			this.sql<{ name: string }>`SELECT name FROM pragma_table_info('threads')`.map((c) => c.name),
+		);
+		if (!threadCols.has("customer_name")) {
 			void this.sql`ALTER TABLE threads ADD COLUMN customer_name TEXT`;
 		}
+		if (!threadCols.has("platform_conversation_id")) {
+			void this.sql`ALTER TABLE threads ADD COLUMN platform_conversation_id TEXT`;
+		}
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS phone_threads (
+				phone TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL,
+				conversation_id TEXT NOT NULL,
+				platform_conversation_id TEXT,
+				customer_name TEXT,
+				updated_at INTEGER NOT NULL
+			)`;
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS dispatched_orders (
 				order_number TEXT PRIMARY KEY,
@@ -182,13 +216,101 @@ export class Ingress extends Agent<Env> {
 	private touchThread(threadId: string, event: ZernioMessageEvent): void {
 		const customerName =
 			event.conversation.participantName?.trim() || event.message.sender?.name?.trim() || null;
+		const platformConversationId = event.conversation.platformConversationId?.trim() || null;
+		const conversationId = event.message.conversationId ?? event.conversation.id;
 		const now = Date.now();
 		void this.sql`
-			INSERT INTO threads (thread_id, last_at, customer_name)
-			VALUES (${threadId}, ${now}, ${customerName})
+			INSERT INTO threads (thread_id, last_at, customer_name, platform_conversation_id)
+			VALUES (${threadId}, ${now}, ${customerName}, ${platformConversationId})
 			ON CONFLICT (thread_id) DO UPDATE SET
 				last_at = ${now},
-				customer_name = COALESCE(${customerName}, threads.customer_name)`;
+				customer_name = COALESCE(${customerName}, threads.customer_name),
+				platform_conversation_id = COALESCE(${platformConversationId}, threads.platform_conversation_id)`;
+		const phoneCount = this.indexMessagePhones({
+			conversationId,
+			customerName,
+			now,
+			platformConversationId,
+			text: event.message.text ?? "",
+			threadId,
+		});
+		this.maybeScheduleBridgeExtract({
+			accountId: event.account.id,
+			conversationId: platformConversationId ?? conversationId,
+			customerName: customerName ?? undefined,
+			event,
+			phoneCount,
+			threadId,
+		});
+	}
+
+	private indexMessagePhones(input: {
+		conversationId: string;
+		customerName: string | null;
+		now: number;
+		platformConversationId: string | null;
+		text: string;
+		threadId: string;
+	}): number {
+		const phones = new Set(input.text.match(EIGHT_DIGIT_PHONE_RE) ?? []);
+		for (const phone of phones) {
+			void this.sql`
+				INSERT INTO phone_threads (
+					phone, thread_id, conversation_id, platform_conversation_id, customer_name, updated_at
+				) VALUES (
+					${phone}, ${input.threadId}, ${input.conversationId},
+					${input.platformConversationId}, ${input.customerName}, ${input.now}
+				)
+				ON CONFLICT (phone) DO UPDATE SET
+					thread_id = excluded.thread_id,
+					conversation_id = excluded.conversation_id,
+					platform_conversation_id = COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id),
+					customer_name = COALESCE(excluded.customer_name, phone_threads.customer_name),
+					updated_at = excluded.updated_at`;
+		}
+		return phones.size;
+	}
+
+	private maybeScheduleBridgeExtract(input: {
+		accountId: string;
+		conversationId: string;
+		customerName?: string;
+		event: ZernioMessageEvent;
+		phoneCount: number;
+		threadId: string;
+	}): void {
+		const bridgeAccount = this.env.BRIDGE_ACCOUNT_ID?.trim();
+		if (!bridgeAccount || input.accountId !== bridgeAccount) {
+			return;
+		}
+		const hasPhoto = (input.event.message.attachments ?? []).some((a) => a.type === "image");
+		const hasHandoff =
+			this.sql<{ thread_id: string }>`
+				SELECT thread_id FROM active_handoffs WHERE thread_id = ${input.threadId} LIMIT 1`.length >
+			0;
+		if (input.phoneCount > 0 || hasPhoto || hasHandoff) {
+			this.ctx.waitUntil(
+				this.scheduleBridgeExtract(input.accountId, input.conversationId, input.customerName),
+			);
+		}
+	}
+
+	private async scheduleBridgeExtract(
+		accountId: string,
+		conversationId: string,
+		customerName?: string,
+	): Promise<void> {
+		try {
+			const bridge = await getAgentByName(this.env.OrderBridge, "default");
+			await bridge.scheduleExtract({ accountId, conversationId, customerName });
+		} catch (error) {
+			logError({
+				error: errorFields(error),
+				event: "error",
+				thread: `zernio:${accountId}:${conversationId}`,
+				where: "ingress_schedule_bridge",
+			});
+		}
 	}
 
 	adminList(since = 0) {
@@ -295,11 +417,20 @@ export class Ingress extends Agent<Env> {
 	}
 
 	resolveThread(key: string): ResolvedThread {
-		const exact = this.sql<{ customer_name: string | null; thread_id: string }>`
-			SELECT thread_id, customer_name FROM threads
-			WHERE thread_id = ${key} LIMIT 1`[0];
+		const exact = this.sql<{
+			customer_name: string | null;
+			platform_conversation_id: string | null;
+			thread_id: string;
+		}>`
+			SELECT thread_id, customer_name, platform_conversation_id FROM threads
+			WHERE thread_id = ${key} OR platform_conversation_id = ${key}
+			ORDER BY last_at DESC LIMIT 1`[0];
 		if (exact !== undefined) {
-			return { customerName: exact.customer_name ?? undefined, threadId: exact.thread_id };
+			return {
+				customerName: exact.customer_name ?? undefined,
+				platformConversationId: exact.platform_conversation_id ?? undefined,
+				threadId: exact.thread_id,
+			};
 		}
 		const suffix = `:${key}`;
 		const handoff = this.sql<{ customer_name: string; thread_id: string }>`
@@ -308,21 +439,96 @@ export class Ingress extends Agent<Env> {
 		if (handoff !== undefined) {
 			return { customerName: handoff.customer_name, threadId: handoff.thread_id };
 		}
-		const row = this.sql<{ customer_name: string | null; thread_id: string }>`
-			SELECT thread_id, customer_name FROM threads
+		const row = this.sql<{
+			customer_name: string | null;
+			platform_conversation_id: string | null;
+			thread_id: string;
+		}>`
+			SELECT thread_id, customer_name, platform_conversation_id FROM threads
 			WHERE thread_id LIKE ${`%${suffix}`} ORDER BY last_at DESC LIMIT 1`[0];
 		return row === undefined
 			? {}
-			: { customerName: row.customer_name ?? undefined, threadId: row.thread_id };
+			: {
+					customerName: row.customer_name ?? undefined,
+					platformConversationId: row.platform_conversation_id ?? undefined,
+					threadId: row.thread_id,
+				};
+	}
+
+	resolvePhoneConversation(phone: string): ResolvedPhoneConversation | undefined {
+		const direct = this.sql<{
+			conversation_id: string;
+			customer_name: string | null;
+			platform_conversation_id: string | null;
+			thread_id: string;
+		}>`
+			SELECT thread_id, conversation_id, platform_conversation_id, customer_name
+			FROM phone_threads WHERE phone = ${phone} LIMIT 1`[0];
+		if (direct !== undefined) {
+			const parsed = parseThreadParts(direct.thread_id);
+			if (parsed !== null) {
+				return {
+					accountId: parsed.accountId,
+					conversationId: direct.platform_conversation_id ?? direct.conversation_id,
+					customerName: direct.customer_name ?? undefined,
+					threadId: direct.thread_id,
+				};
+			}
+		}
+		const fromOrder = this.sql<{
+			customer_name: string | null;
+			platform_conversation_id: string | null;
+			thread_id: string;
+		}>`
+			SELECT ot.thread_id, t.customer_name, t.platform_conversation_id
+			FROM order_threads ot
+			LEFT JOIN threads t ON t.thread_id = ot.thread_id
+			WHERE ot.phone = ${phone}
+			ORDER BY ot.created_at DESC LIMIT 1`[0];
+		if (fromOrder !== undefined) {
+			const parsed = parseThreadParts(fromOrder.thread_id);
+			if (parsed !== null) {
+				return {
+					accountId: parsed.accountId,
+					conversationId: fromOrder.platform_conversation_id ?? parsed.conversationId,
+					customerName: fromOrder.customer_name ?? undefined,
+					threadId: fromOrder.thread_id,
+				};
+			}
+		}
+		return undefined;
 	}
 
 	recordOrderThread(input: { orderNumber: string; phone?: string; threadId: string }): void {
+		const now = Date.now();
 		void this.sql`
 			INSERT INTO order_threads (order_number, thread_id, phone, created_at)
-			VALUES (${input.orderNumber}, ${input.threadId}, ${input.phone ?? null}, ${Date.now()})
+			VALUES (${input.orderNumber}, ${input.threadId}, ${input.phone ?? null}, ${now})
 			ON CONFLICT (order_number) DO UPDATE SET
 				thread_id = excluded.thread_id,
 				phone = COALESCE(excluded.phone, order_threads.phone)`;
+		if (input.phone) {
+			const parsed = parseThreadParts(input.threadId);
+			const threadRow = this.sql<{
+				customer_name: string | null;
+				platform_conversation_id: string | null;
+			}>`SELECT customer_name, platform_conversation_id FROM threads WHERE thread_id = ${input.threadId} LIMIT 1`[0];
+			if (parsed !== null) {
+				void this.sql`
+					INSERT INTO phone_threads (
+						phone, thread_id, conversation_id, platform_conversation_id, customer_name, updated_at
+					) VALUES (
+						${input.phone}, ${input.threadId}, ${parsed.conversationId},
+						${threadRow?.platform_conversation_id ?? null}, ${threadRow?.customer_name ?? null}, ${now}
+					)
+					ON CONFLICT (phone) DO UPDATE SET
+						thread_id = excluded.thread_id,
+						conversation_id = excluded.conversation_id,
+						platform_conversation_id = COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id),
+						customer_name = COALESCE(excluded.customer_name, phone_threads.customer_name),
+						updated_at = excluded.updated_at`;
+			}
+		}
 	}
 
 	resolveOrderThread(orderNumber: string, phone?: string): string | undefined {

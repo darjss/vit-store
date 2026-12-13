@@ -7,7 +7,7 @@ import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { botClient, withTimeout } from "../store";
-import { createDraftOrder, draftCatalogTotal, draftMatchesQuote } from "./drafts";
+import { createDraftOrder, draftAutoImportable, draftCatalogTotal } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -55,8 +55,7 @@ const PAID_ORDER_BEFORE_WINDOW_MS = 30 * 60_000;
 const PAID_ORDER_AFTER_WINDOW_MS = 2 * 60 * 60_000;
 const MAX_RECONCILE_ATTEMPTS = 12;
 const MAX_NO_MATCH_ATTEMPTS = 6;
-const TWELVE_HOURS_MS = 12 * 60 * 60_000;
-const DAY_MS = 24 * 60 * 60_000;
+const SCHEDULE_DEBOUNCE_SECONDS = 45;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
 const SEVENTY_TWO_HOURS_MS = 72 * 60 * 60_000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
@@ -125,8 +124,9 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 	};
 };
 
-// An order Mom quoted in the last day, with a valid phone, an address and at least
-// one active catalog item. Anything else stays out of the review list.
+// An order confirmed in the last 72h, with a valid phone, an address and at least
+// one active catalog item. Quotes may be omitted when the admin confirms with a
+// reaction/thumbs-up; catalog pricing + delivery fee fills the COD total.
 const draftFromOrder = (
 	order: ExtractedOrder,
 	messages: Array<ChatMessage>,
@@ -134,11 +134,11 @@ const draftFromOrder = (
 	now: number,
 ) => {
 	const quotedAt = order.quotedAtMsg === null ? undefined : messages[order.quotedAtMsg]?.at;
+	const anchorAt = quotedAt ?? messages[order.confirmedAtMsg]?.at;
 	if (
 		order.cancelled ||
-		order.quotedTotal === null ||
-		quotedAt === undefined ||
-		now - Date.parse(quotedAt) > DAY_MS
+		anchorAt === undefined ||
+		now - Date.parse(anchorAt) > SEVENTY_TWO_HOURS_MS
 	) {
 		return null;
 	}
@@ -348,6 +348,130 @@ export class OrderBridge extends Agent<Env> {
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL
 			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS scheduled_extracts (
+				conversation_id TEXT PRIMARY KEY,
+				scheduled_at INTEGER NOT NULL
+			)`;
+	}
+
+	// Debounced per-chat wakeup triggered from live Messenger/bot events so
+	// human-closed COD orders land in Postgres within ~45s instead of waiting
+	// for the 5-minute cron.
+	async scheduleExtract(input: {
+		accountId: string;
+		conversationId: string;
+		customerName?: string;
+	}): Promise<void> {
+		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
+		if (
+			mode !== "drafts" ||
+			isIgnoredConversation(this.env, input.conversationId, input.customerName)
+		) {
+			return;
+		}
+		const scheduledAt = Date.now();
+		void this.sql`
+			INSERT INTO scheduled_extracts (conversation_id, scheduled_at)
+			VALUES (${input.conversationId}, ${scheduledAt})
+			ON CONFLICT (conversation_id) DO UPDATE SET scheduled_at = excluded.scheduled_at`;
+		await this.schedule(SCHEDULE_DEBOUNCE_SECONDS, "runScheduledExtract", {
+			accountId: input.accountId,
+			conversationId: input.conversationId,
+			customerName: input.customerName?.trim() || "Хэрэглэгч",
+			scheduledAt,
+		});
+	}
+
+	async runScheduledExtract(payload: {
+		accountId: string;
+		conversationId: string;
+		customerName: string;
+		scheduledAt: number;
+	}): Promise<void> {
+		const [pending] = this.sql<{ scheduled_at: number }>`
+			SELECT scheduled_at FROM scheduled_extracts WHERE conversation_id = ${payload.conversationId}`;
+		if (pending?.scheduled_at !== payload.scheduledAt) {
+			return;
+		}
+		void this.sql`DELETE FROM scheduled_extracts WHERE conversation_id = ${payload.conversationId}`;
+		await this.extractOneConversation({
+			accountId: payload.accountId,
+			bypassHumanGate: false,
+			conversationId: payload.conversationId,
+			customerName: payload.customerName,
+			forceExtract: false,
+			where: "order_bridge_scheduled",
+		});
+	}
+
+	// Real-time wakeup when an unmatched Khan Bank credit SMS arrives with a
+	// customer's 8-digit phone: extracts that thread immediately (bypassing the
+	// recent-human gate and last_msg_id dedupe) so next-day transfers still
+	// produce a DB order and auto-confirm against the waiting credit.
+	async reconcilePhoneCredit(input: {
+		accountId: string;
+		amount: number;
+		conversationId: string;
+		customerName?: string;
+	}): Promise<{ changed: boolean; extracted: boolean }> {
+		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
+		if (
+			mode !== "drafts" ||
+			isIgnoredConversation(this.env, input.conversationId, input.customerName)
+		) {
+			return { changed: false, extracted: false };
+		}
+		return this.extractOneConversation({
+			accountId: input.accountId,
+			bankAmount: input.amount,
+			bypassHumanGate: true,
+			conversationId: input.conversationId,
+			customerName: input.customerName?.trim() || "Хэрэглэгч",
+			forceExtract: true,
+			where: "order_bridge_khan_sms",
+		});
+	}
+
+	private async extractOneConversation(input: {
+		accountId: string;
+		bankAmount?: number;
+		bypassHumanGate: boolean;
+		conversationId: string;
+		customerName: string;
+		forceExtract: boolean;
+		where: string;
+	}): Promise<{ changed: boolean; extracted: boolean }> {
+		const managedByBot = accountIds(this.env).includes(input.accountId);
+		try {
+			const catalog = await this.loadCatalog();
+			const { model, modelId } = createBridgeModel(this.env);
+			const result = await this.processConversation({
+				accountId: input.accountId,
+				bankAmount: input.bankAmount,
+				bypassHumanGate: input.bypassHumanGate,
+				catalog,
+				conversationId: input.conversationId,
+				customerName: input.customerName,
+				forceExtract: input.forceExtract,
+				managedByBot,
+				model,
+				modelId,
+				updatedTime: new Date().toISOString(),
+			});
+			if (managedByBot) {
+				await this.retryPendingPaymentReconciles(input.conversationId);
+			}
+			return result;
+		} catch (error) {
+			logError({
+				error: errorFields(error),
+				event: "error",
+				thread: `zernio:${input.accountId}:${input.conversationId}`,
+				where: input.where,
+			});
+			return { changed: false, extracted: false };
+		}
 	}
 
 	async tick(): Promise<{
@@ -594,7 +718,7 @@ export class OrderBridge extends Agent<Env> {
 		const latestMsgId = all.at(-1)?.id ?? null;
 		const sorted = all.filter((m) => Date.parse(m.createdAt) > since);
 		if (requireRecentHuman) {
-			const cutoff = Date.now() - TWELVE_HOURS_MS;
+			const cutoff = Date.now() - SEVENTY_TWO_HOURS_MS;
 			const hasHuman = sorted.some((m) => {
 				if (m.direction !== "outgoing" || Date.parse(m.createdAt) < cutoff) {
 					return false;
@@ -650,6 +774,7 @@ export class OrderBridge extends Agent<Env> {
 		catalog: Array<CatalogProduct>,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
+		bankAmount?: number,
 	): Promise<void> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
@@ -660,7 +785,7 @@ export class OrderBridge extends Agent<Env> {
 			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
 				continue;
 			}
-			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal}`;
+			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal ?? draftCatalogTotal(draft)}`;
 			const itemsJson = JSON.stringify(draft.items);
 			const paymentSentInt = draft.paymentSent ? 1 : 0;
 			keep.add(draftKey);
@@ -680,7 +805,7 @@ export class OrderBridge extends Agent<Env> {
 					payment_sent = ${paymentSentInt},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
-			await this.autoImport(draftKey);
+			await this.autoImport(draftKey, bankAmount);
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -693,11 +818,12 @@ export class OrderBridge extends Agent<Env> {
 		}
 	}
 
-	// Puts the draft in the DB with nobody tapping anything, when the catalog
-	// subtotal plus an accepted delivery fee (5k or 7k) equals Mom's exact quote
-	// and the order hasn't already been paid in chat. Already-paid chats stay in
-	// /courier so we never create a fake unpaid order on /courier?tab=payments.
-	private async autoImport(draftKey: string): Promise<void> {
+	// Creates an unpaid COD order in Postgres (status: pending, ready for the
+	// admin dashboard to send to TU Delivery). If a matching Khan Bank credit
+	// already arrived, addOrder retroactively confirms payment on creation;
+	// otherwise the order stays pending until the bank SMS arrives. Genuine
+	// quote-vs-catalog mismatches still wait in /courier for review.
+	private async autoImport(draftKey: string, bankAmount?: number): Promise<void> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
 			return;
@@ -709,11 +835,7 @@ export class OrderBridge extends Agent<Env> {
 			event: "bridge_draft" as const,
 			quoted_total: draft.quotedTotal,
 		};
-		if (draft.paymentSent) {
-			log({ ...fields, outcome: "already_paid" });
-			return;
-		}
-		if (!draftMatchesQuote(draft)) {
+		if (!draftAutoImportable(draft, bankAmount)) {
 			log({ ...fields, outcome: "total_mismatch" });
 			return;
 		}
@@ -1135,11 +1257,64 @@ export class OrderBridge extends Agent<Env> {
 		return Math.max(Date.now() - SEVENTY_TWO_HOURS_MS, row?.at ?? 0);
 	}
 
+	private recordBridgeChat(input: {
+		conversationId: string;
+		latestMsgId: string | null;
+		now: number;
+		orderCount: number;
+		orderHash: string;
+		updatedTime: string;
+	}): void {
+		void this.sql`
+			INSERT INTO bridge_chats (
+				conversation_id, updated_time, last_msg_id, last_order_hash, last_order_count, updated_at
+			) VALUES (
+				${input.conversationId}, ${input.updatedTime}, ${input.latestMsgId},
+				${input.orderHash}, ${input.orderCount}, ${input.now}
+			)
+			ON CONFLICT (conversation_id) DO UPDATE SET
+				updated_time = ${input.updatedTime},
+				last_msg_id = ${input.latestMsgId},
+				last_order_hash = ${input.orderHash},
+				last_order_count = ${input.orderCount},
+				updated_at = ${input.now}`;
+	}
+
+	private logBridgeShadow(input: {
+		conversationId: string;
+		messages: Array<ChatMessage>;
+		modelId: string;
+		ms: number;
+		orders: Array<ExtractedOrder>;
+		usage: {
+			inputTokenDetails?: { cacheReadTokens?: number };
+			inputTokens?: number;
+			outputTokens?: number;
+		};
+	}): void {
+		log({
+			conversation: input.conversationId,
+			event: "bridge_shadow",
+			messages: input.messages.length,
+			model: input.modelId,
+			ms: input.ms,
+			order_summaries: input.orders.map(summarizeOrder),
+			orders: input.orders.length,
+			photos: input.messages.reduce((sum, m) => sum + m.photos.length, 0),
+			tokens_cached: input.usage.inputTokenDetails?.cacheReadTokens ?? 0,
+			tokens_in: input.usage.inputTokens ?? 0,
+			tokens_out: input.usage.outputTokens ?? 0,
+		});
+	}
+
 	private async processConversation(input: {
 		accountId: string;
+		bankAmount?: number;
+		bypassHumanGate?: boolean;
 		catalog: Array<CatalogProduct>;
 		conversationId: string;
 		customerName: string;
+		forceExtract?: boolean;
 		managedByBot: boolean;
 		model: ReturnType<typeof createBridgeModel>["model"];
 		modelId: string;
@@ -1152,17 +1327,16 @@ export class OrderBridge extends Agent<Env> {
 			SELECT last_msg_id, last_order_hash FROM bridge_chats
 			WHERE conversation_id = ${input.conversationId}`;
 
+		const requireRecentHuman = input.managedByBot && input.bypassHumanGate !== true;
 		const { latestMsgId, messages, skippedHuman } = await this.fetchChatMessages(
 			input.accountId,
 			input.conversationId,
-			input.managedByBot,
+			requireRecentHuman,
 			this.extractSince(input.conversationId),
 		);
-		if (
-			skippedHuman ||
-			messages.length === 0 ||
-			(latestMsgId !== null && prev?.last_msg_id === latestMsgId)
-		) {
+		const unchangedMsg =
+			!input.forceExtract && latestMsgId !== null && prev?.last_msg_id === latestMsgId;
+		if (skippedHuman || messages.length === 0 || unchangedMsg) {
 			return { changed: false, extracted: false };
 		}
 
@@ -1174,21 +1348,16 @@ export class OrderBridge extends Agent<Env> {
 			reasoningEffort: "low",
 		});
 		const orderHash = await hashOrders(orders);
-		const changed = orders.length > 0 && orderHash !== prev?.last_order_hash;
-		const now = Date.now();
-
-		void this.sql`
-			INSERT INTO bridge_chats (
-				conversation_id, updated_time, last_msg_id, last_order_hash, last_order_count, updated_at
-			) VALUES (
-				${input.conversationId}, ${input.updatedTime}, ${latestMsgId}, ${orderHash}, ${orders.length}, ${now}
-			)
-			ON CONFLICT (conversation_id) DO UPDATE SET
-				updated_time = ${input.updatedTime},
-				last_msg_id = ${latestMsgId},
-				last_order_hash = ${orderHash},
-				last_order_count = ${orders.length},
-				updated_at = ${now}`;
+		const changed =
+			orders.length > 0 && (input.forceExtract === true || orderHash !== prev?.last_order_hash);
+		this.recordBridgeChat({
+			conversationId: input.conversationId,
+			latestMsgId,
+			now: Date.now(),
+			orderCount: orders.length,
+			orderHash,
+			updatedTime: input.updatedTime,
+		});
 
 		if (changed) {
 			if (input.managedByBot) {
@@ -1198,21 +1367,17 @@ export class OrderBridge extends Agent<Env> {
 					input.catalog,
 					messages,
 					orders,
+					input.bankAmount,
 				);
 				await this.reconcilePaidOrders(input.conversationId, messages, orders);
 			}
-			log({
-				conversation: input.conversationId,
-				event: "bridge_shadow",
-				messages: messages.length,
-				model: input.modelId,
+			this.logBridgeShadow({
+				conversationId: input.conversationId,
+				messages,
+				modelId: input.modelId,
 				ms: Date.now() - t0,
-				order_summaries: orders.map(summarizeOrder),
-				orders: orders.length,
-				photos: messages.reduce((sum, m) => sum + m.photos.length, 0),
-				tokens_cached: usage.inputTokenDetails?.cacheReadTokens ?? 0,
-				tokens_in: usage.inputTokens ?? 0,
-				tokens_out: usage.outputTokens ?? 0,
+				orders,
+				usage,
 			});
 		}
 		return { changed, extracted: true };

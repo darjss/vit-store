@@ -1,5 +1,5 @@
 import { getAgentByName } from "agents";
-import { deliveryFee } from "@vit/shared/constants";
+import { deliveryFee, PAYMENT_AMOUNT_TOLERANCE } from "@vit/shared/constants";
 import { isCountrysideAddress } from "../cart";
 import { mnt } from "../copy";
 import type { Env } from "../env";
@@ -22,6 +22,27 @@ export const draftCatalogTotal = (draft: Pick<CapturedDraft, "items">) =>
 export const draftMatchesQuote = (draft: Pick<CapturedDraft, "items" | "quotedTotal">) =>
 	draft.quotedTotal !== null &&
 	ACCEPTED_DELIVERY_FEES.some((fee) => draftSubtotal(draft) + fee === draft.quotedTotal);
+
+export const draftMatchesAmount = (draft: Pick<CapturedDraft, "items">, amount: number) =>
+	ACCEPTED_DELIVERY_FEES.some(
+		(fee) => Math.abs(draftSubtotal(draft) + fee - amount) <= PAYMENT_AMOUNT_TOLERANCE,
+	);
+
+// Auto-import into Postgres as an unpaid COD order (ready for Admin -> Send to TU)
+// whenever either: (a) no total was typed (e.g. thumbs-up confirmation),
+// (b) the quoted total matches catalog + accepted delivery fee, or
+// (c) a verified bank credit matches catalog + accepted delivery fee.
+// Genuine quote-vs-catalog mismatches still park in /courier so missing items
+// aren't shipped blindly.
+export const draftAutoImportable = (
+	draft: Pick<CapturedDraft, "items" | "quotedTotal">,
+	bankAmount?: number,
+) => {
+	if (draft.quotedTotal === null || draftMatchesQuote(draft)) {
+		return true;
+	}
+	return bankAmount !== undefined && draftMatchesAmount(draft, bankAmount);
+};
 
 const draftOrderNotes = (draft: CapturedDraft, catalogTotal: number): string | undefined => {
 	const parts: Array<string> = [];

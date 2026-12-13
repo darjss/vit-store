@@ -10,10 +10,12 @@ import { paymentQueries } from "~/queries/payments";
 
 const CANDIDATE_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const SPLIT_TRANSFER_WINDOW_MS = 24 * 60 * 60_000;
+const RETROACTIVE_CREDIT_WINDOW_MS = 72 * 60 * 60_000;
 
 export type KhanSmsResult =
 	| { orderNumber: string; paymentNumber: string; phone: string; status: "confirmed" }
-	| { status: "duplicate" | "ignored" | "no_reference" | "unmatched" | "unparsed" };
+	| { amount: number; creditId: number; phones: Array<string>; status: "unmatched" }
+	| { status: "duplicate" | "ignored" | "no_reference" | "unparsed" };
 
 const confirmedResult = async (paymentNumber: string): Promise<KhanSmsResult> => {
 	const payment = await paymentQueries.store.getPaymentInfoByNumber(paymentNumber);
@@ -75,7 +77,7 @@ export async function ingestKhanCreditSms(text: string): Promise<KhanSmsResult> 
 		unmatched,
 	});
 	if (!match) {
-		return { status: "unmatched" };
+		return { amount: credit.amount, creditId: id, phones: refs.phones, status: "unmatched" };
 	}
 
 	const result = await confirmPaymentAndNotify({
@@ -84,5 +86,55 @@ export async function ingestKhanCreditSms(text: string): Promise<KhanSmsResult> 
 		provider: "transfer",
 		source: "khan_sms",
 	});
-	return result.confirmed ? confirmedResult(match.paymentNumber) : { status: "unmatched" };
+	return result.confirmed
+		? confirmedResult(match.paymentNumber)
+		: { amount: credit.amount, creditId: id, phones: refs.phones, status: "unmatched" };
+}
+
+// Checks whether an already-recorded unmatched Khan credit pays a newly created
+// transfer order (e.g. customer transferred before OrderBridge imported the
+// chat into Postgres). Uses the exact same matching + confirmation path as live SMS.
+export async function matchUnmatchedKhanCreditsForPayment(paymentNumber: string): Promise<boolean> {
+	const payment = await paymentQueries.store.getPaymentInfoByNumber(paymentNumber);
+	if (
+		!payment ||
+		payment.provider !== "transfer" ||
+		(payment.status !== "pending" && payment.status !== "customer_claimed_paid")
+	) {
+		return false;
+	}
+	const phone = String(payment.order.customerPhone);
+	const unmatched = await paymentQueries.store.getUnmatchedKhanCredits(
+		new Date(Date.now() - RETROACTIVE_CREDIT_WINDOW_MS),
+	);
+	const relevant = unmatched
+		.filter((credit) => {
+			const refs = khanCreditReferences(credit.reference);
+			return refs.paymentNumbers.includes(paymentNumber) || refs.phones.includes(phone);
+		})
+		.toSorted((a, b) => b.id - a.id);
+	if (relevant.length === 0) {
+		return false;
+	}
+	const candidates = [
+		{
+			amount: payment.amount,
+			createdAt: payment.createdAt,
+			paymentNumber,
+			phone,
+		},
+	];
+	for (const credit of relevant) {
+		const match = pickKhanCreditPayment({ candidates, credit, unmatched: relevant });
+		if (match) {
+			const res = await confirmPaymentAndNotify({
+				khanCreditIds: match.creditIds,
+				paymentNumber: match.paymentNumber,
+				provider: "transfer",
+				source: "khan_sms",
+			});
+			return res.confirmed;
+		}
+	}
+	return false;
 }

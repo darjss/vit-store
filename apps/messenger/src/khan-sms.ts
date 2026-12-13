@@ -32,7 +32,33 @@ const notifyCustomer = async (env: Env, orderNumber: string, phone: string) => {
 	return res.sent;
 };
 
-export const khanSmsWebhook = async (request: Request, env: Env): Promise<Response> => {
+const reconcileUnmatchedCredit = async (
+	env: Env,
+	amount: number,
+	phones: Array<string>,
+): Promise<void> => {
+	const ingress = await getAgentByName(env.Ingress, "default");
+	for (const phone of phones) {
+		const target = await ingress.resolvePhoneConversation(phone);
+		if (target === undefined) {
+			continue;
+		}
+		const bridge = await getAgentByName(env.OrderBridge, "default");
+		await bridge.reconcilePhoneCredit({
+			accountId: target.accountId,
+			amount,
+			conversationId: target.conversationId,
+			customerName: target.customerName,
+		});
+		return;
+	}
+};
+
+export const khanSmsWebhook = async (
+	request: Request,
+	env: Env,
+	ctx?: ExecutionContext,
+): Promise<Response> => {
 	if (!(await secretOk(request.headers.get("x-khan-sms-secret"), env.KHAN_SMS_SECRET))) {
 		return new Response("unauthorized", { status: 401 });
 	}
@@ -53,6 +79,20 @@ export const khanSmsWebhook = async (request: Request, env: Env): Promise<Respon
 			result.status === "confirmed"
 				? await notifyCustomer(env, result.orderNumber, result.phone)
 				: false;
+		if (result.status === "unmatched" && result.phones.length > 0) {
+			const task = reconcileUnmatchedCredit(env, result.amount, result.phones).catch((error) => {
+				logError({
+					error: errorFields(error),
+					event: "khan_sms",
+					status: "bridge_reconcile_error",
+				});
+			});
+			if (ctx) {
+				ctx.waitUntil(task);
+			} else {
+				await task;
+			}
+		}
 		log({
 			event: "khan_sms",
 			notified,
