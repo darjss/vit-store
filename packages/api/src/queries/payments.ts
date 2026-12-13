@@ -1,7 +1,7 @@
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { db } from "~/db/client";
 import {
-	KhaanConsumedTransactionsTable,
+	KhanBankCreditsTable,
 	MessengerNotificationFailuresTable,
 	OrderDetailsTable,
 	OrdersTable,
@@ -13,13 +13,20 @@ import {
 	PurchaseReceiptItemsTable,
 	SalesTable,
 } from "~/db/schema";
-import { recordConsumedKhaanTransaction } from "~/lib/payments/consumed-transaction";
+import {
+	type KhanCreditCandidate,
+	KhanCreditAlreadyUsedError,
+	type KhanCreditReferences,
+} from "~/lib/payments/khan-credit";
 import { applyStockTransition } from "~/lib/stock/transition";
 import type { TransactionType } from "~/lib/types";
 import type { paymentProvider, paymentStatus } from "~/lib/utils";
-import { isVoidOrderStatus } from "~/routers/admin/order-transition";
+import { isVoidOrderStatus, VOID_ORDER_STATUSES } from "~/routers/admin/order-transition";
 
 type PaymentProviderType = (typeof paymentProvider)[number];
+
+// A Khan SMS can land a few minutes before the payment row it pays.
+const HAND_CONFIRM_CREDIT_SKEW_MS = 10 * 60_000;
 type PaymentStatusType = (typeof paymentStatus)[number];
 
 // Accept either a live db() handle or a transaction tx so the canonical
@@ -362,14 +369,18 @@ export const paymentQueries = {
 		async confirmPaymentAndApplyStock(
 			paymentNumber: string,
 			provider: PaymentProviderType,
-			consumedKhaanTransactions?: Array<{ fingerprint: string }>,
+			khanCreditIds?: Array<number>,
 		) {
 			const confirmed = await db().transaction(async (tx) => {
 				// Lock the owning order row BEFORE flipping payment status or deducting
 				// stock so concurrent admin cancel/refund/delete cannot race with payment
 				// confirmation and void/deleted orders never deduct stock or book sales.
 				const [paymentRow] = await tx
-					.select({ id: PaymentsTable.id, orderId: PaymentsTable.orderId })
+					.select({
+						createdAt: PaymentsTable.createdAt,
+						id: PaymentsTable.id,
+						orderId: PaymentsTable.orderId,
+					})
 					.from(PaymentsTable)
 					.where(
 						and(eq(PaymentsTable.paymentNumber, paymentNumber), isNull(PaymentsTable.deletedAt)),
@@ -379,6 +390,7 @@ export const paymentQueries = {
 				}
 				const [order] = await tx
 					.select({
+						customerPhone: OrdersTable.customerPhone,
 						deletedAt: OrdersTable.deletedAt,
 						id: OrdersTable.id,
 						status: OrdersTable.status,
@@ -390,21 +402,45 @@ export const paymentQueries = {
 					return false;
 				}
 
-				// Record consumed Khaan fingerprints BEFORE the status flip and
-				// regardless of whether THIS call wins the flip. A concurrent
-				// admin confirm may flip status→success first, causing the UPDATE
-				// below to claim 0 rows; the fingerprint must still be recorded so
-				// the bank transaction cannot be replayed against a later order.
-				// recordConsumedKhaanTransaction is idempotent for the same
-				// paymentNumber and throws KhaanTransactionAlreadyConsumedError
-				// (aborting this tx) when a DIFFERENT payment already consumed it.
-				if (consumedKhaanTransactions?.length) {
-					for (const { fingerprint } of consumedKhaanTransactions) {
-						await recordConsumedKhaanTransaction(tx, {
-							fingerprint,
-							paymentNumber,
-						});
+				// Claim the Khan credits BEFORE the status flip and regardless of
+				// whether THIS call wins it. A concurrent admin confirm may flip the
+				// status first; the credits still belong to this payment, so they
+				// can never pay a later order. A credit another payment already
+				// holds aborts the whole confirm.
+				if (khanCreditIds?.length) {
+					const claimed = await tx
+						.update(KhanBankCreditsTable)
+						.set({ paymentNumber })
+						.where(
+							and(
+								inArray(KhanBankCreditsTable.id, khanCreditIds),
+								isNull(KhanBankCreditsTable.paymentNumber),
+							),
+						)
+						.returning({ id: KhanBankCreditsTable.id });
+					if (claimed.length !== khanCreditIds.length) {
+						throw new KhanCreditAlreadyUsedError();
 					}
+				} else if (provider === "transfer") {
+					// A hand confirm can't say which credits paid it. Claim every
+					// unmatched credit since the payment that names its phone or
+					// number, so none of them can count toward a later order.
+					await tx
+						.update(KhanBankCreditsTable)
+						.set({ paymentNumber })
+						.where(
+							and(
+								isNull(KhanBankCreditsTable.paymentNumber),
+								gte(
+									KhanBankCreditsTable.createdAt,
+									new Date(paymentRow.createdAt.getTime() - HAND_CONFIRM_CREDIT_SKEW_MS),
+								),
+								or(
+									sql`${KhanBankCreditsTable.reference} ~ ${`(^|[^0-9])${order.customerPhone}([^0-9]|$)`}`,
+									sql`upper(${KhanBankCreditsTable.reference}) like ${`%${paymentNumber}%`}`,
+								),
+							),
+						);
 				}
 				const [claimedPayment] = await tx
 					.update(PaymentsTable)
@@ -498,15 +534,72 @@ export const paymentQueries = {
 			});
 			return result[0];
 		},
-		async getConsumedKhaanFingerprints(fingerprints: Array<string>): Promise<Set<string>> {
-			if (fingerprints.length === 0) {
-				return new Set();
+		// Returns the new row id, or null when the fingerprint is already stored.
+		async getKhanCreditByFingerprint(fingerprint: string) {
+			const [row] = await db()
+				.select({ id: KhanBankCreditsTable.id, paymentNumber: KhanBankCreditsTable.paymentNumber })
+				.from(KhanBankCreditsTable)
+				.where(eq(KhanBankCreditsTable.fingerprint, fingerprint));
+			return row ?? null;
+		},
+		async getUnmatchedKhanCredits(since: Date) {
+			return db()
+				.select({
+					amount: KhanBankCreditsTable.amount,
+					id: KhanBankCreditsTable.id,
+					reference: KhanBankCreditsTable.reference,
+				})
+				.from(KhanBankCreditsTable)
+				.where(
+					and(
+						isNull(KhanBankCreditsTable.paymentNumber),
+						gte(KhanBankCreditsTable.createdAt, since),
+					),
+				);
+		},
+		async insertKhanCredit(input: { amount: number; fingerprint: string; reference: string }) {
+			const [row] = await db()
+				.insert(KhanBankCreditsTable)
+				.values(input)
+				.onConflictDoNothing({ target: KhanBankCreditsTable.fingerprint })
+				.returning({ id: KhanBankCreditsTable.id });
+			return row?.id ?? null;
+		},
+		// Unpaid payments a Khan credit could pay: named by payment number or by
+		// the order's phone, created since `since`, on a live order.
+		async getKhanCreditCandidates(
+			refs: KhanCreditReferences & { since: Date },
+		): Promise<Array<KhanCreditCandidate>> {
+			const phones = refs.phones.map(Number);
+			const named = [
+				...(refs.paymentNumbers.length > 0
+					? [inArray(PaymentsTable.paymentNumber, refs.paymentNumbers)]
+					: []),
+				...(phones.length > 0 ? [inArray(OrdersTable.customerPhone, phones)] : []),
+			];
+			if (named.length === 0) {
+				return [];
 			}
 			const rows = await db()
-				.select({ fingerprint: KhaanConsumedTransactionsTable.fingerprint })
-				.from(KhaanConsumedTransactionsTable)
-				.where(inArray(KhaanConsumedTransactionsTable.fingerprint, fingerprints));
-			return new Set(rows.map((row) => row.fingerprint));
+				.select({
+					amount: PaymentsTable.amount,
+					createdAt: PaymentsTable.createdAt,
+					paymentNumber: PaymentsTable.paymentNumber,
+					phone: OrdersTable.customerPhone,
+				})
+				.from(PaymentsTable)
+				.innerJoin(OrdersTable, eq(OrdersTable.id, PaymentsTable.orderId))
+				.where(
+					and(
+						or(...named),
+						inArray(PaymentsTable.status, ["pending", "customer_claimed_paid"]),
+						isNull(PaymentsTable.deletedAt),
+						isNull(OrdersTable.deletedAt),
+						notInArray(OrdersTable.status, [...VOID_ORDER_STATUSES]),
+						gte(PaymentsTable.createdAt, refs.since),
+					),
+				);
+			return rows.map((row) => ({ ...row, phone: String(row.phone) }));
 		},
 		async getPaymentByNumber(paymentNumber: string) {
 			return await db().query.PaymentsTable.findFirst({

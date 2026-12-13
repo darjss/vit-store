@@ -19,6 +19,7 @@ export interface Env extends Cloudflare.Env {
 	IGNORED_PARTICIPANT_NAMES?: string;
 	INBOX_RECOVER_SECONDS?: string;
 	Ingress: DurableObjectNamespace<Ingress>;
+	KHAN_SMS_SECRET?: string;
 	LLM?: Fetcher;
 	LOADER?: WorkerLoader;
 	MESSENGER_INBOUND_BUCKET?: R2Bucket;

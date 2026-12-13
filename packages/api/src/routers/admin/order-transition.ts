@@ -12,10 +12,10 @@
  * deducted once on activation, restored once on cancel/refund/delete, and
  * never double-restored on repeated calls or cancelled->refunded flips.
  */
-const VOID_ORDER_STATUSES = new Set<string>(["cancelled", "refunded"]);
+export const VOID_ORDER_STATUSES = ["cancelled", "refunded"] as const;
 
 export function isVoidOrderStatus(orderStatus: string | undefined): boolean {
-	return orderStatus !== undefined && VOID_ORDER_STATUSES.has(orderStatus);
+	return VOID_ORDER_STATUSES.some((status) => status === orderStatus);
 }
 
 export function isOrderHoldingStock(
