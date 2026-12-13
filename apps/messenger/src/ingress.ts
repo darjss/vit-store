@@ -264,7 +264,11 @@ export class Ingress extends Agent<Env> {
 				ON CONFLICT (phone) DO UPDATE SET
 					thread_id = excluded.thread_id,
 					conversation_id = excluded.conversation_id,
-					platform_conversation_id = COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id),
+					platform_conversation_id = CASE
+						WHEN phone_threads.thread_id = excluded.thread_id
+							THEN COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id)
+						ELSE excluded.platform_conversation_id
+					END,
 					customer_name = COALESCE(excluded.customer_name, phone_threads.customer_name),
 					updated_at = excluded.updated_at`;
 		}
@@ -524,7 +528,11 @@ export class Ingress extends Agent<Env> {
 					ON CONFLICT (phone) DO UPDATE SET
 						thread_id = excluded.thread_id,
 						conversation_id = excluded.conversation_id,
-						platform_conversation_id = COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id),
+						platform_conversation_id = CASE
+							WHEN phone_threads.thread_id = excluded.thread_id
+								THEN COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id)
+							ELSE excluded.platform_conversation_id
+						END,
 						customer_name = COALESCE(excluded.customer_name, phone_threads.customer_name),
 						updated_at = excluded.updated_at`;
 			}

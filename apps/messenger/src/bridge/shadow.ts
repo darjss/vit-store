@@ -74,6 +74,7 @@ export type CapturedDraft = {
 	customerName: string;
 	deliveryFee: number | null;
 	draftKey: string;
+	hasUnmatchedItems: boolean;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
 	paymentSent: boolean;
@@ -98,6 +99,7 @@ type CapturedDraftRow = {
 	customer_name: string;
 	delivery_fee: number | null;
 	draft_key: string;
+	has_unmatched_items: number | null;
 	items_json: string;
 	order_number: string | null;
 	payment_sent: number | null;
@@ -115,6 +117,7 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 		customerName: r.customer_name,
 		deliveryFee: r.delivery_fee,
 		draftKey: r.draft_key,
+		hasUnmatchedItems: r.has_unmatched_items === 1,
 		items: parsed.success ? parsed.output : [],
 		orderNumber: r.order_number,
 		paymentSent: r.payment_sent === 1,
@@ -156,6 +159,7 @@ const draftFromOrder = (
 	return {
 		address,
 		deliveryFee: order.deliveryFee,
+		hasUnmatchedItems: items.length < order.items.length,
 		items,
 		paymentSent: order.paymentSent,
 		phone,
@@ -326,6 +330,10 @@ export class OrderBridge extends Agent<Env> {
 		}
 		if (!columns.has("payment_sent")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN payment_sent INTEGER NOT NULL DEFAULT 0`;
+		}
+		if (!columns.has("has_unmatched_items")) {
+			void this
+				.sql`ALTER TABLE captured_drafts ADD COLUMN has_unmatched_items INTEGER NOT NULL DEFAULT 0`;
 		}
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS reconciled_payments (
@@ -775,11 +783,12 @@ export class OrderBridge extends Agent<Env> {
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 		bankAmount?: number,
-	): Promise<void> {
+	): Promise<Map<ExtractedOrder, string>> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
 		this.releaseStaleClaims(now);
 		const keep = new Set<string>();
+		const imported = new Map<ExtractedOrder, string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now);
 			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
@@ -788,14 +797,15 @@ export class OrderBridge extends Agent<Env> {
 			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal ?? draftCatalogTotal(draft)}`;
 			const itemsJson = JSON.stringify(draft.items);
 			const paymentSentInt = draft.paymentSent ? 1 : 0;
+			const unmatchedInt = draft.hasUnmatchedItems ? 1 : 0;
 			keep.add(draftKey);
 			void this.sql`
 				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, delivery_fee, payment_sent, status, created_at
+					quoted_total, delivery_fee, payment_sent, has_unmatched_items, status, created_at
 				) VALUES (
 					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
-					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, 'pending', ${now}
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, ${unmatchedInt}, 'pending', ${now}
 				)
 				ON CONFLICT (draft_key) DO UPDATE SET
 					customer_name = ${customerName},
@@ -803,9 +813,13 @@ export class OrderBridge extends Agent<Env> {
 					items_json = ${itemsJson},
 					delivery_fee = ${draft.deliveryFee},
 					payment_sent = ${paymentSentInt},
+					has_unmatched_items = ${unmatchedInt},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
-			await this.autoImport(draftKey, bankAmount);
+			const orderNumber = await this.autoImport(draftKey, bankAmount);
+			if (orderNumber !== undefined) {
+				imported.set(order, orderNumber);
+			}
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -816,17 +830,18 @@ export class OrderBridge extends Agent<Env> {
 					.sql`UPDATE captured_drafts SET status = 'superseded' WHERE draft_key = ${draft_key}`;
 			}
 		}
+		return imported;
 	}
 
 	// Creates an unpaid COD order in Postgres (status: pending, ready for the
 	// admin dashboard to send to TU Delivery). If a matching Khan Bank credit
 	// already arrived, addOrder retroactively confirms payment on creation;
-	// otherwise the order stays pending until the bank SMS arrives. Genuine
-	// quote-vs-catalog mismatches still wait in /courier for review.
-	private async autoImport(draftKey: string, bankAmount?: number): Promise<void> {
+	// otherwise the order stays pending until the bank SMS arrives. Drafts with
+	// unmatched/inactive items or quote mismatches still wait in /courier.
+	private async autoImport(draftKey: string, bankAmount?: number): Promise<string | undefined> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
-			return;
+			return undefined;
 		}
 		const catalogTotal = draftCatalogTotal(draft);
 		const fields = {
@@ -836,19 +851,21 @@ export class OrderBridge extends Agent<Env> {
 			quoted_total: draft.quotedTotal,
 		};
 		if (!draftAutoImportable(draft, bankAmount)) {
-			log({ ...fields, outcome: "total_mismatch" });
-			return;
+			log({ ...fields, outcome: draft.hasUnmatchedItems ? "unmatched_items" : "total_mismatch" });
+			return undefined;
 		}
 		if (this.claimCapturedDraft(draftKey) === undefined) {
-			return;
+			return undefined;
 		}
 		try {
 			const orderNumber = await createDraftOrder(this.env, draft, "auto");
 			this.markCapturedDraft(draftKey, "imported", orderNumber);
 			log({ ...fields, order_number: orderNumber, outcome: "auto_imported" });
+			return orderNumber;
 		} catch (error) {
 			this.markCapturedDraft(draftKey, "pending");
 			logError({ ...fields, error: errorFields(error), outcome: "error" });
+			return undefined;
 		}
 	}
 
@@ -884,6 +901,7 @@ export class OrderBridge extends Agent<Env> {
 		conversationId: string,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
+		importedOrders: Map<ExtractedOrder, string>,
 	): Promise<void> {
 		const now = Date.now();
 		const keepKeys = new Set<string>();
@@ -891,6 +909,18 @@ export class OrderBridge extends Agent<Env> {
 			const candidate = this.extractPaymentEvidence(conversationId, messages, order);
 			if (candidate === undefined || this.isEvidenceReconciled(candidate.evidenceKey)) {
 				continue;
+			}
+			const importedOrderNumber = importedOrders.get(order);
+			if (importedOrderNumber !== undefined) {
+				const handled = await this.reconcileJustImportedOrder(
+					conversationId,
+					importedOrderNumber,
+					candidate,
+					now,
+				);
+				if (handled) {
+					continue;
+				}
 			}
 			keepKeys.add(candidate.evidenceKey);
 			void this.sql`
@@ -917,6 +947,74 @@ export class OrderBridge extends Agent<Env> {
 			}
 		}
 		await this.retryPendingPaymentReconciles(conversationId);
+	}
+
+	// Ties a delayed auto-imported order directly to its own admin payment
+	// acknowledgement without weakening PAYMENT_CLOCK_SKEW_MS for unrelated orders.
+	private async reconcileJustImportedOrder(
+		conversationId: string,
+		orderNumber: string,
+		candidate: {
+			confirmedAtMs: number;
+			evidenceKey: string;
+			observedAmount: number;
+			orderConfirmedAtMs: number;
+			phone: string;
+		},
+		now: number,
+	): Promise<boolean> {
+		const client = botClient(this.env);
+		if (client === undefined) {
+			return false;
+		}
+		const res = await client.order.getPaginatedOrders
+			.query(
+				{
+					includeAllStatuses: true,
+					page: 1,
+					pageSize: 5,
+					searchTerm: orderNumber,
+				},
+				{ signal: withTimeout() },
+			)
+			.catch(() => undefined);
+		const order = res?.orders.find((o) => o.orderNumber === orderNumber);
+		if (
+			order === undefined ||
+			order.paymentNumber === null ||
+			!amountMatchesOrder(candidate.observedAmount, order.total)
+		) {
+			return false;
+		}
+		if (order.paymentStatus === "success") {
+			await this.syncPaidThreadSilently(orderNumber, candidate.phone);
+			this.markEvidenceReconciled(
+				candidate.evidenceKey,
+				conversationId,
+				orderNumber,
+				order.paymentNumber,
+				now,
+			);
+			return true;
+		}
+		await this.confirmMatchedPayment(
+			client,
+			{
+				attempts: 0,
+				confirmed_at_ms: candidate.confirmedAtMs,
+				conversation_id: conversationId,
+				created_at: now,
+				evidence_key: candidate.evidenceKey,
+				last_error: null,
+				observed_amount: candidate.observedAmount,
+				order_confirmed_at_ms: candidate.orderConfirmedAtMs,
+				phone: candidate.phone,
+				updated_at: now,
+			},
+			{ orderNumber, paymentNumber: order.paymentNumber, total: order.total },
+			now,
+		);
+		return this.isEvidenceReconciled(candidate.evidenceKey);
 	}
 
 	private extractPaymentEvidence(
@@ -1361,7 +1459,7 @@ export class OrderBridge extends Agent<Env> {
 
 		if (changed) {
 			if (input.managedByBot) {
-				await this.saveManualDrafts(
+				const importedOrders = await this.saveManualDrafts(
 					input.conversationId,
 					input.customerName,
 					input.catalog,
@@ -1369,7 +1467,7 @@ export class OrderBridge extends Agent<Env> {
 					orders,
 					input.bankAmount,
 				);
-				await this.reconcilePaidOrders(input.conversationId, messages, orders);
+				await this.reconcilePaidOrders(input.conversationId, messages, orders, importedOrders);
 			}
 			this.logBridgeShadow({
 				conversationId: input.conversationId,
