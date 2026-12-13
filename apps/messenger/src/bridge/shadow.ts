@@ -7,7 +7,7 @@ import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { botClient, withTimeout } from "../store";
-import { createDraftOrder, draftCatalogTotal, draftMatchesQuote } from "./drafts";
+import { createDraftOrder, draftAutoImportable, draftCatalogTotal } from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -55,8 +55,7 @@ const PAID_ORDER_BEFORE_WINDOW_MS = 30 * 60_000;
 const PAID_ORDER_AFTER_WINDOW_MS = 2 * 60 * 60_000;
 const MAX_RECONCILE_ATTEMPTS = 12;
 const MAX_NO_MATCH_ATTEMPTS = 6;
-const TWELVE_HOURS_MS = 12 * 60 * 60_000;
-const DAY_MS = 24 * 60 * 60_000;
+const SCHEDULE_DEBOUNCE_SECONDS = 45;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
 const SEVENTY_TWO_HOURS_MS = 72 * 60 * 60_000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
@@ -75,6 +74,7 @@ export type CapturedDraft = {
 	customerName: string;
 	deliveryFee: number | null;
 	draftKey: string;
+	hasUnmatchedItems: boolean;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
 	paymentSent: boolean;
@@ -99,6 +99,7 @@ type CapturedDraftRow = {
 	customer_name: string;
 	delivery_fee: number | null;
 	draft_key: string;
+	has_unmatched_items: number | null;
 	items_json: string;
 	order_number: string | null;
 	payment_sent: number | null;
@@ -116,6 +117,7 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 		customerName: r.customer_name,
 		deliveryFee: r.delivery_fee,
 		draftKey: r.draft_key,
+		hasUnmatchedItems: r.has_unmatched_items === 1,
 		items: parsed.success ? parsed.output : [],
 		orderNumber: r.order_number,
 		paymentSent: r.payment_sent === 1,
@@ -125,8 +127,9 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 	};
 };
 
-// An order Mom quoted in the last day, with a valid phone, an address and at least
-// one active catalog item. Anything else stays out of the review list.
+// An order confirmed in the last 72h, with a valid phone, an address and at least
+// one active catalog item. Quotes may be omitted when the admin confirms with a
+// reaction/thumbs-up; catalog pricing + delivery fee fills the COD total.
 const draftFromOrder = (
 	order: ExtractedOrder,
 	messages: Array<ChatMessage>,
@@ -134,11 +137,11 @@ const draftFromOrder = (
 	now: number,
 ) => {
 	const quotedAt = order.quotedAtMsg === null ? undefined : messages[order.quotedAtMsg]?.at;
+	const anchorAt = quotedAt ?? messages[order.confirmedAtMsg]?.at;
 	if (
 		order.cancelled ||
-		order.quotedTotal === null ||
-		quotedAt === undefined ||
-		now - Date.parse(quotedAt) > DAY_MS
+		anchorAt === undefined ||
+		now - Date.parse(anchorAt) > SEVENTY_TWO_HOURS_MS
 	) {
 		return null;
 	}
@@ -156,6 +159,7 @@ const draftFromOrder = (
 	return {
 		address,
 		deliveryFee: order.deliveryFee,
+		hasUnmatchedItems: items.length < order.items.length,
 		items,
 		paymentSent: order.paymentSent,
 		phone,
@@ -327,6 +331,10 @@ export class OrderBridge extends Agent<Env> {
 		if (!columns.has("payment_sent")) {
 			void this.sql`ALTER TABLE captured_drafts ADD COLUMN payment_sent INTEGER NOT NULL DEFAULT 0`;
 		}
+		if (!columns.has("has_unmatched_items")) {
+			void this
+				.sql`ALTER TABLE captured_drafts ADD COLUMN has_unmatched_items INTEGER NOT NULL DEFAULT 0`;
+		}
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS reconciled_payments (
 				evidence_key TEXT PRIMARY KEY,
@@ -348,6 +356,130 @@ export class OrderBridge extends Agent<Env> {
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL
 			)`;
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS scheduled_extracts (
+				conversation_id TEXT PRIMARY KEY,
+				scheduled_at INTEGER NOT NULL
+			)`;
+	}
+
+	// Debounced per-chat wakeup triggered from live Messenger/bot events so
+	// human-closed COD orders land in Postgres within ~45s instead of waiting
+	// for the 5-minute cron.
+	async scheduleExtract(input: {
+		accountId: string;
+		conversationId: string;
+		customerName?: string;
+	}): Promise<void> {
+		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
+		if (
+			mode !== "drafts" ||
+			isIgnoredConversation(this.env, input.conversationId, input.customerName)
+		) {
+			return;
+		}
+		const scheduledAt = Date.now();
+		void this.sql`
+			INSERT INTO scheduled_extracts (conversation_id, scheduled_at)
+			VALUES (${input.conversationId}, ${scheduledAt})
+			ON CONFLICT (conversation_id) DO UPDATE SET scheduled_at = excluded.scheduled_at`;
+		await this.schedule(SCHEDULE_DEBOUNCE_SECONDS, "runScheduledExtract", {
+			accountId: input.accountId,
+			conversationId: input.conversationId,
+			customerName: input.customerName?.trim() || "Хэрэглэгч",
+			scheduledAt,
+		});
+	}
+
+	async runScheduledExtract(payload: {
+		accountId: string;
+		conversationId: string;
+		customerName: string;
+		scheduledAt: number;
+	}): Promise<void> {
+		const [pending] = this.sql<{ scheduled_at: number }>`
+			SELECT scheduled_at FROM scheduled_extracts WHERE conversation_id = ${payload.conversationId}`;
+		if (pending?.scheduled_at !== payload.scheduledAt) {
+			return;
+		}
+		void this.sql`DELETE FROM scheduled_extracts WHERE conversation_id = ${payload.conversationId}`;
+		await this.extractOneConversation({
+			accountId: payload.accountId,
+			bypassHumanGate: false,
+			conversationId: payload.conversationId,
+			customerName: payload.customerName,
+			forceExtract: false,
+			where: "order_bridge_scheduled",
+		});
+	}
+
+	// Real-time wakeup when an unmatched Khan Bank credit SMS arrives with a
+	// customer's 8-digit phone: extracts that thread immediately (bypassing the
+	// recent-human gate and last_msg_id dedupe) so next-day transfers still
+	// produce a DB order and auto-confirm against the waiting credit.
+	async reconcilePhoneCredit(input: {
+		accountId: string;
+		amount: number;
+		conversationId: string;
+		customerName?: string;
+	}): Promise<{ changed: boolean; extracted: boolean }> {
+		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
+		if (
+			mode !== "drafts" ||
+			isIgnoredConversation(this.env, input.conversationId, input.customerName)
+		) {
+			return { changed: false, extracted: false };
+		}
+		return this.extractOneConversation({
+			accountId: input.accountId,
+			bankAmount: input.amount,
+			bypassHumanGate: true,
+			conversationId: input.conversationId,
+			customerName: input.customerName?.trim() || "Хэрэглэгч",
+			forceExtract: true,
+			where: "order_bridge_khan_sms",
+		});
+	}
+
+	private async extractOneConversation(input: {
+		accountId: string;
+		bankAmount?: number;
+		bypassHumanGate: boolean;
+		conversationId: string;
+		customerName: string;
+		forceExtract: boolean;
+		where: string;
+	}): Promise<{ changed: boolean; extracted: boolean }> {
+		const managedByBot = accountIds(this.env).includes(input.accountId);
+		try {
+			const catalog = await this.loadCatalog();
+			const { model, modelId } = createBridgeModel(this.env);
+			const result = await this.processConversation({
+				accountId: input.accountId,
+				bankAmount: input.bankAmount,
+				bypassHumanGate: input.bypassHumanGate,
+				catalog,
+				conversationId: input.conversationId,
+				customerName: input.customerName,
+				forceExtract: input.forceExtract,
+				managedByBot,
+				model,
+				modelId,
+				updatedTime: new Date().toISOString(),
+			});
+			if (managedByBot) {
+				await this.retryPendingPaymentReconciles(input.conversationId);
+			}
+			return result;
+		} catch (error) {
+			logError({
+				error: errorFields(error),
+				event: "error",
+				thread: `zernio:${input.accountId}:${input.conversationId}`,
+				where: input.where,
+			});
+			return { changed: false, extracted: false };
+		}
 	}
 
 	async tick(): Promise<{
@@ -594,7 +726,7 @@ export class OrderBridge extends Agent<Env> {
 		const latestMsgId = all.at(-1)?.id ?? null;
 		const sorted = all.filter((m) => Date.parse(m.createdAt) > since);
 		if (requireRecentHuman) {
-			const cutoff = Date.now() - TWELVE_HOURS_MS;
+			const cutoff = Date.now() - SEVENTY_TWO_HOURS_MS;
 			const hasHuman = sorted.some((m) => {
 				if (m.direction !== "outgoing" || Date.parse(m.createdAt) < cutoff) {
 					return false;
@@ -650,27 +782,30 @@ export class OrderBridge extends Agent<Env> {
 		catalog: Array<CatalogProduct>,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
-	): Promise<void> {
+		bankAmount?: number,
+	): Promise<Map<ExtractedOrder, string>> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
 		this.releaseStaleClaims(now);
 		const keep = new Set<string>();
+		const imported = new Map<ExtractedOrder, string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now);
 			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
 				continue;
 			}
-			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal}`;
+			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal ?? draftCatalogTotal(draft)}`;
 			const itemsJson = JSON.stringify(draft.items);
 			const paymentSentInt = draft.paymentSent ? 1 : 0;
+			const unmatchedInt = draft.hasUnmatchedItems ? 1 : 0;
 			keep.add(draftKey);
 			void this.sql`
 				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, delivery_fee, payment_sent, status, created_at
+					quoted_total, delivery_fee, payment_sent, has_unmatched_items, status, created_at
 				) VALUES (
 					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
-					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, 'pending', ${now}
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, ${unmatchedInt}, 'pending', ${now}
 				)
 				ON CONFLICT (draft_key) DO UPDATE SET
 					customer_name = ${customerName},
@@ -678,9 +813,13 @@ export class OrderBridge extends Agent<Env> {
 					items_json = ${itemsJson},
 					delivery_fee = ${draft.deliveryFee},
 					payment_sent = ${paymentSentInt},
+					has_unmatched_items = ${unmatchedInt},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
-			await this.autoImport(draftKey);
+			const orderNumber = await this.autoImport(draftKey, bankAmount);
+			if (orderNumber !== undefined) {
+				imported.set(order, orderNumber);
+			}
 		}
 		const pending = this.sql<{ draft_key: string }>`
 			SELECT draft_key FROM captured_drafts
@@ -691,16 +830,18 @@ export class OrderBridge extends Agent<Env> {
 					.sql`UPDATE captured_drafts SET status = 'superseded' WHERE draft_key = ${draft_key}`;
 			}
 		}
+		return imported;
 	}
 
-	// Puts the draft in the DB with nobody tapping anything, when the catalog
-	// subtotal plus an accepted delivery fee (5k or 7k) equals Mom's exact quote
-	// and the order hasn't already been paid in chat. Already-paid chats stay in
-	// /courier so we never create a fake unpaid order on /courier?tab=payments.
-	private async autoImport(draftKey: string): Promise<void> {
+	// Creates an unpaid COD order in Postgres (status: pending, ready for the
+	// admin dashboard to send to TU Delivery). If a matching Khan Bank credit
+	// already arrived, addOrder retroactively confirms payment on creation;
+	// otherwise the order stays pending until the bank SMS arrives. Drafts with
+	// unmatched/inactive items or quote mismatches still wait in /courier.
+	private async autoImport(draftKey: string, bankAmount?: number): Promise<string | undefined> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
-			return;
+			return undefined;
 		}
 		const catalogTotal = draftCatalogTotal(draft);
 		const fields = {
@@ -709,24 +850,22 @@ export class OrderBridge extends Agent<Env> {
 			event: "bridge_draft" as const,
 			quoted_total: draft.quotedTotal,
 		};
-		if (draft.paymentSent) {
-			log({ ...fields, outcome: "already_paid" });
-			return;
-		}
-		if (!draftMatchesQuote(draft)) {
-			log({ ...fields, outcome: "total_mismatch" });
-			return;
+		if (!draftAutoImportable(draft, bankAmount)) {
+			log({ ...fields, outcome: draft.hasUnmatchedItems ? "unmatched_items" : "total_mismatch" });
+			return undefined;
 		}
 		if (this.claimCapturedDraft(draftKey) === undefined) {
-			return;
+			return undefined;
 		}
 		try {
 			const orderNumber = await createDraftOrder(this.env, draft, "auto");
 			this.markCapturedDraft(draftKey, "imported", orderNumber);
 			log({ ...fields, order_number: orderNumber, outcome: "auto_imported" });
+			return orderNumber;
 		} catch (error) {
 			this.markCapturedDraft(draftKey, "pending");
 			logError({ ...fields, error: errorFields(error), outcome: "error" });
+			return undefined;
 		}
 	}
 
@@ -762,6 +901,7 @@ export class OrderBridge extends Agent<Env> {
 		conversationId: string,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
+		importedOrders: Map<ExtractedOrder, string>,
 	): Promise<void> {
 		const now = Date.now();
 		const keepKeys = new Set<string>();
@@ -769,6 +909,18 @@ export class OrderBridge extends Agent<Env> {
 			const candidate = this.extractPaymentEvidence(conversationId, messages, order);
 			if (candidate === undefined || this.isEvidenceReconciled(candidate.evidenceKey)) {
 				continue;
+			}
+			const importedOrderNumber = importedOrders.get(order);
+			if (importedOrderNumber !== undefined) {
+				const handled = await this.reconcileJustImportedOrder(
+					conversationId,
+					importedOrderNumber,
+					candidate,
+					now,
+				);
+				if (handled) {
+					continue;
+				}
 			}
 			keepKeys.add(candidate.evidenceKey);
 			void this.sql`
@@ -795,6 +947,74 @@ export class OrderBridge extends Agent<Env> {
 			}
 		}
 		await this.retryPendingPaymentReconciles(conversationId);
+	}
+
+	// Ties a delayed auto-imported order directly to its own admin payment
+	// acknowledgement without weakening PAYMENT_CLOCK_SKEW_MS for unrelated orders.
+	private async reconcileJustImportedOrder(
+		conversationId: string,
+		orderNumber: string,
+		candidate: {
+			confirmedAtMs: number;
+			evidenceKey: string;
+			observedAmount: number;
+			orderConfirmedAtMs: number;
+			phone: string;
+		},
+		now: number,
+	): Promise<boolean> {
+		const client = botClient(this.env);
+		if (client === undefined) {
+			return false;
+		}
+		const res = await client.order.getPaginatedOrders
+			.query(
+				{
+					includeAllStatuses: true,
+					page: 1,
+					pageSize: 5,
+					searchTerm: orderNumber,
+				},
+				{ signal: withTimeout() },
+			)
+			.catch(() => undefined);
+		const order = res?.orders.find((o) => o.orderNumber === orderNumber);
+		if (
+			order === undefined ||
+			order.paymentNumber === null ||
+			!amountMatchesOrder(candidate.observedAmount, order.total)
+		) {
+			return false;
+		}
+		if (order.paymentStatus === "success") {
+			await this.syncPaidThreadSilently(orderNumber, candidate.phone);
+			this.markEvidenceReconciled(
+				candidate.evidenceKey,
+				conversationId,
+				orderNumber,
+				order.paymentNumber,
+				now,
+			);
+			return true;
+		}
+		await this.confirmMatchedPayment(
+			client,
+			{
+				attempts: 0,
+				confirmed_at_ms: candidate.confirmedAtMs,
+				conversation_id: conversationId,
+				created_at: now,
+				evidence_key: candidate.evidenceKey,
+				last_error: null,
+				observed_amount: candidate.observedAmount,
+				order_confirmed_at_ms: candidate.orderConfirmedAtMs,
+				phone: candidate.phone,
+				updated_at: now,
+			},
+			{ orderNumber, paymentNumber: order.paymentNumber, total: order.total },
+			now,
+		);
+		return this.isEvidenceReconciled(candidate.evidenceKey);
 	}
 
 	private extractPaymentEvidence(
@@ -1135,11 +1355,64 @@ export class OrderBridge extends Agent<Env> {
 		return Math.max(Date.now() - SEVENTY_TWO_HOURS_MS, row?.at ?? 0);
 	}
 
+	private recordBridgeChat(input: {
+		conversationId: string;
+		latestMsgId: string | null;
+		now: number;
+		orderCount: number;
+		orderHash: string;
+		updatedTime: string;
+	}): void {
+		void this.sql`
+			INSERT INTO bridge_chats (
+				conversation_id, updated_time, last_msg_id, last_order_hash, last_order_count, updated_at
+			) VALUES (
+				${input.conversationId}, ${input.updatedTime}, ${input.latestMsgId},
+				${input.orderHash}, ${input.orderCount}, ${input.now}
+			)
+			ON CONFLICT (conversation_id) DO UPDATE SET
+				updated_time = ${input.updatedTime},
+				last_msg_id = ${input.latestMsgId},
+				last_order_hash = ${input.orderHash},
+				last_order_count = ${input.orderCount},
+				updated_at = ${input.now}`;
+	}
+
+	private logBridgeShadow(input: {
+		conversationId: string;
+		messages: Array<ChatMessage>;
+		modelId: string;
+		ms: number;
+		orders: Array<ExtractedOrder>;
+		usage: {
+			inputTokenDetails?: { cacheReadTokens?: number };
+			inputTokens?: number;
+			outputTokens?: number;
+		};
+	}): void {
+		log({
+			conversation: input.conversationId,
+			event: "bridge_shadow",
+			messages: input.messages.length,
+			model: input.modelId,
+			ms: input.ms,
+			order_summaries: input.orders.map(summarizeOrder),
+			orders: input.orders.length,
+			photos: input.messages.reduce((sum, m) => sum + m.photos.length, 0),
+			tokens_cached: input.usage.inputTokenDetails?.cacheReadTokens ?? 0,
+			tokens_in: input.usage.inputTokens ?? 0,
+			tokens_out: input.usage.outputTokens ?? 0,
+		});
+	}
+
 	private async processConversation(input: {
 		accountId: string;
+		bankAmount?: number;
+		bypassHumanGate?: boolean;
 		catalog: Array<CatalogProduct>;
 		conversationId: string;
 		customerName: string;
+		forceExtract?: boolean;
 		managedByBot: boolean;
 		model: ReturnType<typeof createBridgeModel>["model"];
 		modelId: string;
@@ -1152,17 +1425,16 @@ export class OrderBridge extends Agent<Env> {
 			SELECT last_msg_id, last_order_hash FROM bridge_chats
 			WHERE conversation_id = ${input.conversationId}`;
 
+		const requireRecentHuman = input.managedByBot && input.bypassHumanGate !== true;
 		const { latestMsgId, messages, skippedHuman } = await this.fetchChatMessages(
 			input.accountId,
 			input.conversationId,
-			input.managedByBot,
+			requireRecentHuman,
 			this.extractSince(input.conversationId),
 		);
-		if (
-			skippedHuman ||
-			messages.length === 0 ||
-			(latestMsgId !== null && prev?.last_msg_id === latestMsgId)
-		) {
+		const unchangedMsg =
+			!input.forceExtract && latestMsgId !== null && prev?.last_msg_id === latestMsgId;
+		if (skippedHuman || messages.length === 0 || unchangedMsg) {
 			return { changed: false, extracted: false };
 		}
 
@@ -1174,45 +1446,36 @@ export class OrderBridge extends Agent<Env> {
 			reasoningEffort: "low",
 		});
 		const orderHash = await hashOrders(orders);
-		const changed = orders.length > 0 && orderHash !== prev?.last_order_hash;
-		const now = Date.now();
-
-		void this.sql`
-			INSERT INTO bridge_chats (
-				conversation_id, updated_time, last_msg_id, last_order_hash, last_order_count, updated_at
-			) VALUES (
-				${input.conversationId}, ${input.updatedTime}, ${latestMsgId}, ${orderHash}, ${orders.length}, ${now}
-			)
-			ON CONFLICT (conversation_id) DO UPDATE SET
-				updated_time = ${input.updatedTime},
-				last_msg_id = ${latestMsgId},
-				last_order_hash = ${orderHash},
-				last_order_count = ${orders.length},
-				updated_at = ${now}`;
+		const changed =
+			orders.length > 0 && (input.forceExtract === true || orderHash !== prev?.last_order_hash);
+		this.recordBridgeChat({
+			conversationId: input.conversationId,
+			latestMsgId,
+			now: Date.now(),
+			orderCount: orders.length,
+			orderHash,
+			updatedTime: input.updatedTime,
+		});
 
 		if (changed) {
 			if (input.managedByBot) {
-				await this.saveManualDrafts(
+				const importedOrders = await this.saveManualDrafts(
 					input.conversationId,
 					input.customerName,
 					input.catalog,
 					messages,
 					orders,
+					input.bankAmount,
 				);
-				await this.reconcilePaidOrders(input.conversationId, messages, orders);
+				await this.reconcilePaidOrders(input.conversationId, messages, orders, importedOrders);
 			}
-			log({
-				conversation: input.conversationId,
-				event: "bridge_shadow",
-				messages: messages.length,
-				model: input.modelId,
+			this.logBridgeShadow({
+				conversationId: input.conversationId,
+				messages,
+				modelId: input.modelId,
 				ms: Date.now() - t0,
-				order_summaries: orders.map(summarizeOrder),
-				orders: orders.length,
-				photos: messages.reduce((sum, m) => sum + m.photos.length, 0),
-				tokens_cached: usage.inputTokenDetails?.cacheReadTokens ?? 0,
-				tokens_in: usage.inputTokens ?? 0,
-				tokens_out: usage.outputTokens ?? 0,
+				orders,
+				usage,
 			});
 		}
 		return { changed, extracted: true };

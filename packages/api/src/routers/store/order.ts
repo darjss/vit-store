@@ -24,6 +24,7 @@ import {
 	trackQpayInvoiceCreatedServerSide,
 } from "~/lib/integrations/posthog";
 import { kv } from "~/lib/kv";
+import { matchUnmatchedKhanCreditsForPayment } from "~/lib/payments/khan-sms";
 import { enqueueUnpaidReminder } from "~/lib/payments/notification-outbox";
 import { createQpayInvoice } from "~/lib/payments/qpay";
 import { createSession, setSessionTokenCookie } from "~/lib/session/store";
@@ -465,6 +466,14 @@ export const order = router({
 				payAfterDelivery,
 				provider,
 			});
+			if (paymentNumber && provider === "transfer") {
+				await matchUnmatchedKhanCreditsForPayment(paymentNumber).catch((error) => {
+					ctx.log.error(error instanceof Error ? error : new Error(String(error)), {
+						event: "khan_sms.retroactive_match_failed",
+						paymentNumber,
+					});
+				});
+			}
 			schedulePostCheckoutPaymentWork(ctx, paymentNumber, provider, reused);
 
 			if (paymentNumber && !reused) {
