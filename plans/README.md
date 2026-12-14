@@ -7,7 +7,7 @@ Generated on 2026-07-18 against `878c937c3621ab35002e453da563f6ba551d6e86`. This
 | Plan | Accepted finding                                                                                                                     | Priority | Effort | Depends on | Suggested label | Status |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------ | -------: | -----: | ---------- | --------------- | ------ |
 | 001  | [A-01 — Require an admin session before writes](001-require-an-admin-session-before-writes.md)                                       |       P0 |      M | —          | ready-for-human | TODO   |
-| 002  | [A-03 — Place product creation inside the signed-in admin area](002-place-product-creation-inside-the-signed-in-admin-area.md)       |       P0 |      S | —          | ready-for-agent | TODO   |
+| 002  | [A-03 — Place product creation inside the signed-in admin area](002-place-product-creation-inside-the-signed-in-admin-area.md)       |       P0 |      S | —          | ready-for-agent | DONE   |
 | 003  | [A-04 — Bind address updates to the signed-in Customer](003-bind-address-updates-to-the-signed-in-customer.md)                       |       P0 |      S | —          | ready-for-agent | TODO   |
 | 004  | [A-09 — Return the Customer from the Order transaction](004-return-the-customer-from-the-order-transaction.md)                       |       P0 |      S | —          | ready-for-agent | TODO   |
 | 005  | [A-07 — Make transfer claims safe to repeat](005-make-transfer-claims-safe-to-repeat.md)                                             |       P0 |      M | —          | needs-info      | TODO   |
@@ -22,7 +22,7 @@ Generated on 2026-07-18 against `878c937c3621ab35002e453da563f6ba551d6e86`. This
 | 014  | [S-03 — Use one QPay create-and-store function](014-use-one-qpay-create-and-store-function.md)                                       |       P1 |      M | 004        | needs-info      | TODO   |
 | 015  | [S-04 — Attempt both scheduled jobs every time](015-attempt-both-scheduled-jobs-every-time.md)                                       |       P2 |      S | —          | needs-info      | TODO   |
 | 016  | [S-05 — List the admin functions the assistant already has](016-list-the-admin-functions-the-assistant-already-has.md)               |       P2 |      S | —          | ready-for-agent | TODO   |
-| 017  | [D-01 — Delete stale diagnostics and the cart placeholder](017-delete-stale-diagnostics-and-the-cart-placeholder.md)                 |       P2 |      M | —          | ready-for-human | TODO   |
+| 017  | [D-01 — Delete stale diagnostics and the cart placeholder](017-delete-stale-diagnostics-and-the-cart-placeholder.md)                 |       P2 |      M | —          | ready-for-human | DONE   |
 | 018  | [D-03 — Delete unused shared copies and pass-through files](018-delete-unused-shared-copies-and-pass-through-files.md)               |       P2 |      S | —          | ready-for-agent | TODO   |
 | 019  | [D-04 — Remove the install-only CI job](019-remove-the-install-only-ci-job.md)                                                       |       P2 |      S | —          | ready-for-human | TODO   |
 | 020  | [D-08 — Untrack reproducible reports and the dev log](020-untrack-reproducible-reports-and-the-dev-log.md)                           |       P2 |      S | —          | needs-info      | TODO   |

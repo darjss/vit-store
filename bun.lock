@@ -184,7 +184,6 @@
         "@upstash/redis": "^1.38.2",
         "@upstash/search": "^0.1.7",
         "@vit/shared": "workspace:*",
-        "@warriorteam/messenger-sdk": "^1.5.3",
         "@wesend/node": "^0.6.2",
         "ai": "^6.0.40",
         "dotenv": "catalog:",
@@ -1685,8 +1684,6 @@
     "@vscode/emmet-helper": ["@vscode/emmet-helper@2.11.0", "", { "dependencies": { "emmet": "^2.4.3", "jsonc-parser": "^2.3.0", "vscode-languageserver-textdocument": "^1.0.1", "vscode-languageserver-types": "^3.15.1", "vscode-uri": "^3.0.8" } }, "sha512-QLxjQR3imPZPQltfbWRnHU6JecWTF1QSWhx3GAKQpslx7y3Dp6sIIXhKjiUJ/BR9FX8PVthjr9PD6pNwOJfAzw=="],
 
     "@vscode/l10n": ["@vscode/l10n@0.0.18", "", {}, "sha512-KYSIHVmslkaCDyw013pphY+d7x1qV8IZupYfeIfzNA+nsaWHbn5uPuQRvdRFsa9zFzGeudPuoGoZ1Op4jrJXIQ=="],
-
-    "@warriorteam/messenger-sdk": ["@warriorteam/messenger-sdk@1.5.3", "", {}, "sha512-PsqhVcWw7QEX0qJ2ux3jTMNhvGEtSMqwqG+y5AONd7eEwuSgcJA9RQRDvbq630fLX5JAY5ekxxge6GlYS9hI0A=="],
 
     "@wesend/node": ["@wesend/node@0.6.2", "", {}, "sha512-4gFcsPP1vZaQ/K+CsEwX5s+iDwhSlmzz8n+rB5SmL8tQBA/EnAm7C5Ti3u9voL/5Qdx7uwoxBojUc3iyoTmvxA=="],
 
