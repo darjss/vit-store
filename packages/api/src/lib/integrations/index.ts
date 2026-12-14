@@ -13,12 +13,6 @@ export {
 	verifyTuWebhookSignature,
 } from "~/lib/integrations/delivery/webhook";
 export { sendEmail } from "~/lib/integrations/email";
-export {
-	type MessengerWebhookPayload,
-	messenger,
-	messengerWebhookHandler,
-	messengerWebhookPayloadSchema,
-} from "~/lib/integrations/messenger";
 export type { PostHogConfig } from "~/lib/integrations/posthog";
 export { createPostHogClient, PostHogClient } from "~/lib/integrations/posthog";
 export type { SendSmsInput, SentSms, SmsCarrier } from "~/lib/integrations/sms";

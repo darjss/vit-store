@@ -56,7 +56,6 @@
 		"@upstash/redis": "^1.38.2",
 		"@upstash/search": "^0.1.7",
 		"@vit/shared": "workspace:*",
-		"@warriorteam/messenger-sdk": "^1.5.3",
 		"@wesend/node": "^0.6.2",
 		"ai": "^6.0.40",
 		"dotenv": "catalog:",

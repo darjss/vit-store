@@ -226,12 +226,6 @@ export const adminQueries = {
 		};
 	},
 
-	async getProductBenchmark() {
-		return db().query.ProductsTable.findMany({
-			with: { images: { where: isNull(ProductImagesTable.deletedAt) } },
-		});
-	},
-
 	async getProductById(id: number) {
 		return db().query.ProductsTable.findFirst({
 			where: and(eq(ProductsTable.id, id), isNull(ProductsTable.deletedAt)),

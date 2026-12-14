@@ -29,8 +29,8 @@ const LEGACY_COMPLEXITY_ALLOWLIST = new Map<string, number>([
 	["apps/admin/src/routes/_dash/analytics.tsx", 1],
 	["apps/admin/src/routes/_dash/orders.$id.tsx", 1],
 	["apps/admin/src/routes/_dash/products.index.tsx", 1],
+	["apps/admin/src/routes/_dash/products.add.tsx", 1],
 	["apps/admin/src/routes/_dash/purchases.add.tsx", 1],
-	["apps/admin/src/routes/products.add.tsx", 1],
 	["apps/storev2/src/components/order-tracking-form.tsx", 1],
 	["apps/storev2/src/components/product/restock-notify-sheet.tsx", 1],
 ]);

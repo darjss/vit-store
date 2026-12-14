@@ -47,7 +47,6 @@ export default defineConfig({
 		sitemap({
 			changefreq: "weekly",
 			filter: (page) =>
-				!page.includes("/benchmark") &&
 				!page.includes("/cart") &&
 				!page.includes("/checkout") &&
 				!page.includes("/login") &&
@@ -56,8 +55,7 @@ export default defineConfig({
 				!page.includes("/order/") &&
 				!page.includes("/privacy-policy") &&
 				!page.includes("/returns-refunds") &&
-				!page.includes("/terms-of-service") &&
-				!page.includes("/test"),
+				!page.includes("/terms-of-service"),
 			lastmod: new Date(),
 			priority: 0.7,
 		}),

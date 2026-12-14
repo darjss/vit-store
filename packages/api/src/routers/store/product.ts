@@ -3,7 +3,6 @@ import { productQueries } from "@vit/api/queries";
 import { CACHE_POLICY, inventoryTag, PRODUCTS_TAG, productTag } from "@vit/shared";
 import { PRODUCT_PRESET_FILTERS, PRODUCT_SORT_DIRECTIONS } from "@vit/shared/domain/product";
 import * as v from "valibot";
-import { runProductBenchmark } from "~/lib/benchmark/product-benchmark";
 import { markCacheable } from "~/lib/cache/workers-cache";
 import { PRODUCT_SEARCH_SORT_FIELDS } from "~/lib/product-search/types";
 import { createVerifiedRestockSubscription, subscribeVerifiedPhoneToRestock } from "~/lib/restock";
@@ -208,18 +207,6 @@ export const product = router({
 		const products = await q.getPrerenderCatalog();
 		markCacheable(ctx, CACHE_POLICY.productsList, [PRODUCTS_TAG]);
 		return products;
-	}),
-
-	getProductBenchmark: publicProcedure.query(async () => {
-		try {
-			return await runProductBenchmark();
-		} catch (error) {
-			throw new TRPCError({
-				cause: error,
-				code: "INTERNAL_SERVER_ERROR",
-				message: "Failed to run benchmark",
-			});
-		}
 	}),
 
 	getProductById: publicProcedure
