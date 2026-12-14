@@ -3,6 +3,7 @@ import { Agent, getAgentByName } from "agents";
 import { createChatSdkState } from "agents/chat-sdk";
 import { Chat, type Message } from "chat";
 import { admit, type ZernioMessageEvent } from "./admit";
+import { phonesInText } from "./cart";
 import type { Conversation } from "./conversation";
 import { type InboundItem, normalizeInboundItem } from "./conversation";
 import type { Env } from "./env";
@@ -39,8 +40,6 @@ export type SeedPhoneEntry = {
 	phone: string;
 	updatedAt: number;
 };
-
-const EIGHT_DIGIT_PHONE_RE = /(?<!\d)[6-9]\d{7}(?!\d)/g;
 
 const parseThreadParts = (
 	threadId: string,
@@ -260,7 +259,7 @@ export class Ingress extends Agent<Env> {
 		text: string;
 		threadId: string;
 	}): number {
-		const phones = new Set(input.text.match(EIGHT_DIGIT_PHONE_RE) ?? []);
+		const phones = new Set(phonesInText(input.text));
 		for (const phone of phones) {
 			void this.sql`
 				INSERT INTO phone_threads (

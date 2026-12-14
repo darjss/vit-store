@@ -2,7 +2,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { Agent, getAgentByName } from "agents";
 import * as v from "valibot";
 import { isIgnoredConversation } from "../admit";
-import { normalizePhone, PHONE_RE } from "../cart";
+import { normalizePhone, PHONE_RE, phonesInText } from "../cart";
 import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
@@ -50,7 +50,6 @@ const messageListSchema = v.looseObject({
 });
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
-const CUSTOMER_PHONE_RE = /(?<!\d)[6-9]\d{7}(?!\d)/g;
 const CLAIM_STALE_MS = 2 * 60_000;
 const PAYMENT_CLOCK_SKEW_MS = 10 * 60_000;
 const PAID_ORDER_BEFORE_WINDOW_MS = 30 * 60_000;
@@ -146,8 +145,8 @@ const extractPriorCustomerHints = (
 		if (msg?.direction !== "incoming" || !msg.message) {
 			continue;
 		}
-		const matches = msg.message.match(CUSTOMER_PHONE_RE);
-		const priorPhone = matches?.at(-1);
+		const matches = phonesInText(msg.message);
+		const priorPhone = matches.at(-1);
 		if (priorPhone === undefined) {
 			continue;
 		}
@@ -185,7 +184,7 @@ const orderAnchorAt = (order: ExtractedOrder, messages: Array<ChatMessage>) => {
 };
 
 const orderContact = (order: ExtractedOrder, knownCustomer?: KnownCustomerProfile) => ({
-	address: order.address?.trim() || knownCustomer?.address?.trim() || "",
+	address: order.address?.trim() || (order.pickup ? "" : (knownCustomer?.address?.trim() ?? "")),
 	phone: normalizePhone(order.phone ?? "") || normalizePhone(knownCustomer?.phone ?? ""),
 });
 
@@ -202,6 +201,7 @@ const draftFromOrder = (
 	const anchorAt = orderAnchorAt(order, messages);
 	if (
 		order.cancelled ||
+		order.pickup ||
 		anchorAt === undefined ||
 		now - Date.parse(anchorAt) > SEVENTY_TWO_HOURS_MS
 	) {
@@ -1619,6 +1619,7 @@ export class OrderBridge extends Agent<Env> {
 				input.accountId,
 				input.conversationId,
 				input.customerName,
+				messages,
 				orders,
 			);
 			if (input.managedByBot) {
@@ -1655,18 +1656,45 @@ export class OrderBridge extends Agent<Env> {
 		accountId: string,
 		conversationId: string,
 		customerName: string,
+		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 	): Promise<void> {
-		const phones = new Set(
-			orders.map((o) => normalizePhone(o.phone ?? "")).filter((p) => PHONE_RE.test(p)),
-		);
-		if (phones.size === 0) {
+		const phoneTimestamps = new Map<string, number>();
+		const bump = (phone: string, atMs: number) => {
+			if (!PHONE_RE.test(phone) || !Number.isFinite(atMs) || atMs <= 0) {
+				return;
+			}
+			const prev = phoneTimestamps.get(phone);
+			if (prev === undefined || atMs > prev) {
+				phoneTimestamps.set(phone, Math.trunc(atMs));
+			}
+		};
+		for (const msg of messages) {
+			if (msg.direction !== "incoming") {
+				continue;
+			}
+			const atMs = Date.parse(msg.at);
+			for (const phone of phonesInText(msg.text)) {
+				bump(phone, atMs);
+			}
+		}
+		for (const order of orders) {
+			const phone = normalizePhone(order.phone ?? "");
+			if (!PHONE_RE.test(phone) || phoneTimestamps.has(phone)) {
+				continue;
+			}
+			const anchorAt = orderAnchorAt(order, messages);
+			if (anchorAt !== undefined) {
+				bump(phone, Date.parse(anchorAt));
+			}
+		}
+		if (phoneTimestamps.size === 0) {
 			return;
 		}
 		const ingress = await getAgentByName(this.env.Ingress, "default");
-		for (const phone of phones) {
+		for (const [phone, updatedAt] of phoneTimestamps) {
 			await ingress
-				.recordPhoneConversation({ accountId, conversationId, customerName, phone })
+				.recordPhoneConversation({ accountId, conversationId, customerName, phone, updatedAt })
 				.catch(() => {});
 		}
 	}
