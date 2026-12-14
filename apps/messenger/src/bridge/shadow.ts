@@ -13,6 +13,7 @@ import {
 	type ChatMessage,
 	type ExtractedOrder,
 	extractOrders,
+	type KnownCustomerProfile,
 } from "./extract";
 
 const MAX_CHATS_PER_TICK = 8;
@@ -49,6 +50,7 @@ const messageListSchema = v.looseObject({
 });
 
 const META_AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
+const CUSTOMER_PHONE_RE = /(?<!\d)[6-9]\d{7}(?!\d)/g;
 const CLAIM_STALE_MS = 2 * 60_000;
 const PAYMENT_CLOCK_SKEW_MS = 10 * 60_000;
 const PAID_ORDER_BEFORE_WINDOW_MS = 30 * 60_000;
@@ -127,6 +129,66 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 	};
 };
 
+type PriorCustomerHints = {
+	priorPhone?: string;
+	priorPhoneAtMs?: number;
+	priorSnippets: Array<string>;
+};
+
+// Scans older incoming messages (already fetched in Zernio's 100-message window)
+// for a repeat customer's prior 8-digit phone and nearby address snippets.
+// Outgoing messages are ignored so shop/courier phone numbers never pollute it.
+const extractPriorCustomerHints = (
+	older: Array<{ createdAt: string; direction: "incoming" | "outgoing"; message?: string }>,
+): PriorCustomerHints => {
+	for (let i = older.length - 1; i >= 0; i--) {
+		const msg = older[i];
+		if (msg?.direction !== "incoming" || !msg.message) {
+			continue;
+		}
+		const matches = msg.message.match(CUSTOMER_PHONE_RE);
+		const priorPhone = matches?.at(-1);
+		if (priorPhone === undefined) {
+			continue;
+		}
+		const parsedAt = Date.parse(msg.createdAt);
+		const priorPhoneAtMs = Number.isFinite(parsedAt) ? parsedAt : undefined;
+		const snippets: Array<string> = [];
+		const start = Math.max(0, i - 2);
+		const end = Math.min(older.length - 1, i + 2);
+		for (let j = start; j <= end; j++) {
+			const neighbor = older[j];
+			const text = neighbor?.direction === "incoming" ? neighbor.message?.trim() : "";
+			if (text) {
+				snippets.push(text.slice(0, 200));
+			}
+		}
+		return { priorPhone, priorPhoneAtMs, priorSnippets: snippets.slice(0, 3) };
+	}
+	return { priorSnippets: [] };
+};
+
+const activeDraftItems = (
+	items: ExtractedOrder["items"],
+	byId: Map<number, CatalogProduct>,
+): Array<CapturedDraftItem> =>
+	items.flatMap((item) => {
+		const prod = item.productId === null ? undefined : byId.get(item.productId);
+		return prod?.status === "active"
+			? [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }]
+			: [];
+	});
+
+const orderAnchorAt = (order: ExtractedOrder, messages: Array<ChatMessage>) => {
+	const quotedAt = order.quotedAtMsg === null ? undefined : messages[order.quotedAtMsg]?.at;
+	return quotedAt ?? messages[order.confirmedAtMsg]?.at;
+};
+
+const orderContact = (order: ExtractedOrder, knownCustomer?: KnownCustomerProfile) => ({
+	address: order.address?.trim() || knownCustomer?.address?.trim() || "",
+	phone: normalizePhone(order.phone ?? "") || normalizePhone(knownCustomer?.phone ?? ""),
+});
+
 // An order confirmed in the last 72h, with a valid phone, an address and at least
 // one active catalog item. Quotes may be omitted when the admin confirms with a
 // reaction/thumbs-up; catalog pricing + delivery fee fills the COD total.
@@ -135,9 +197,9 @@ const draftFromOrder = (
 	messages: Array<ChatMessage>,
 	byId: Map<number, CatalogProduct>,
 	now: number,
+	knownCustomer?: KnownCustomerProfile,
 ) => {
-	const quotedAt = order.quotedAtMsg === null ? undefined : messages[order.quotedAtMsg]?.at;
-	const anchorAt = quotedAt ?? messages[order.confirmedAtMsg]?.at;
+	const anchorAt = orderAnchorAt(order, messages);
 	if (
 		order.cancelled ||
 		anchorAt === undefined ||
@@ -145,14 +207,8 @@ const draftFromOrder = (
 	) {
 		return null;
 	}
-	const phone = normalizePhone(order.phone ?? "");
-	const address = order.address?.trim() ?? "";
-	const items: Array<CapturedDraftItem> = order.items.flatMap((item) => {
-		const prod = item.productId === null ? undefined : byId.get(item.productId);
-		return prod?.status === "active"
-			? [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }]
-			: [];
-	});
+	const { address, phone } = orderContact(order, knownCustomer);
+	const items = activeDraftItems(order.items, byId);
 	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
 		return null;
 	}
@@ -422,6 +478,7 @@ export class OrderBridge extends Agent<Env> {
 		amount: number;
 		conversationId: string;
 		customerName?: string;
+		phone?: string;
 	}): Promise<{ changed: boolean; extracted: boolean }> {
 		const mode = this.env.BRIDGE_MODE?.trim() ?? "off";
 		if (
@@ -433,6 +490,7 @@ export class OrderBridge extends Agent<Env> {
 		return this.extractOneConversation({
 			accountId: input.accountId,
 			bankAmount: input.amount,
+			bankPhone: input.phone,
 			bypassHumanGate: true,
 			conversationId: input.conversationId,
 			customerName: input.customerName?.trim() || "Хэрэглэгч",
@@ -444,6 +502,7 @@ export class OrderBridge extends Agent<Env> {
 	private async extractOneConversation(input: {
 		accountId: string;
 		bankAmount?: number;
+		bankPhone?: string;
 		bypassHumanGate: boolean;
 		conversationId: string;
 		customerName: string;
@@ -457,6 +516,7 @@ export class OrderBridge extends Agent<Env> {
 			const result = await this.processConversation({
 				accountId: input.accountId,
 				bankAmount: input.bankAmount,
+				bankPhone: input.bankPhone,
 				bypassHumanGate: input.bypassHumanGate,
 				catalog,
 				conversationId: input.conversationId,
@@ -708,7 +768,14 @@ export class OrderBridge extends Agent<Env> {
 		conversationId: string,
 		requireRecentHuman: boolean,
 		since: number,
-	): Promise<{ latestMsgId: string | null; messages: Array<ChatMessage>; skippedHuman?: boolean }> {
+	): Promise<{
+		latestMsgId: string | null;
+		messages: Array<ChatMessage>;
+		priorPhone?: string;
+		priorPhoneAtMs?: number;
+		priorSnippets: Array<string>;
+		skippedHuman?: boolean;
+	}> {
 		const url =
 			`${zernioBaseUrl(this.env)}/v1/inbox/conversations/${encodeURIComponent(conversationId)}/messages` +
 			`?accountId=${encodeURIComponent(accountId)}&sortOrder=desc&limit=100`;
@@ -724,7 +791,9 @@ export class OrderBridge extends Agent<Env> {
 			(a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt),
 		);
 		const latestMsgId = all.at(-1)?.id ?? null;
+		const older = all.filter((m) => Date.parse(m.createdAt) <= since);
 		const sorted = all.filter((m) => Date.parse(m.createdAt) > since);
+		const { priorPhone, priorPhoneAtMs, priorSnippets } = extractPriorCustomerHints(older);
 		if (requireRecentHuman) {
 			const cutoff = Date.now() - SEVENTY_TWO_HOURS_MS;
 			const hasHuman = sorted.some((m) => {
@@ -737,7 +806,14 @@ export class OrderBridge extends Agent<Env> {
 				return m.sentVia === "human" || (m.sentVia === null && m.senderName === "You");
 			});
 			if (!hasHuman) {
-				return { latestMsgId, messages: [], skippedHuman: true };
+				return {
+					latestMsgId,
+					messages: [],
+					priorPhone,
+					priorPhoneAtMs,
+					priorSnippets,
+					skippedHuman: true,
+				};
 			}
 		}
 		// Keep the newest MAX_PHOTOS_PER_CHAT non-sticker images so long repeat-buyer
@@ -770,7 +846,70 @@ export class OrderBridge extends Agent<Env> {
 			photos: photosByMsg.get(msgIndex) ?? [],
 			text: (m.message ?? "").trim(),
 		}));
-		return { latestMsgId, messages };
+		return { latestMsgId, messages, priorPhone, priorPhoneAtMs, priorSnippets };
+	}
+
+	private async resolveKnownCustomer(input: {
+		accountId: string;
+		bankPhone?: string;
+		conversationId: string;
+		customerName: string;
+		priorPhone?: string;
+		priorPhoneAtMs?: number;
+		priorSnippets: Array<string>;
+	}): Promise<KnownCustomerProfile | undefined> {
+		const ingress = await getAgentByName(this.env.Ingress, "default");
+		const phone =
+			input.bankPhone ??
+			input.priorPhone ??
+			(await ingress.resolveConversationPhone(input.conversationId));
+		if (!phone || !PHONE_RE.test(phone)) {
+			return undefined;
+		}
+		if (input.priorPhone) {
+			await ingress
+				.recordPhoneConversation({
+					accountId: input.accountId,
+					conversationId: input.conversationId,
+					customerName: input.customerName,
+					phone: input.priorPhone,
+					updatedAt: input.priorPhoneAtMs ?? 0,
+				})
+				.catch(() => {});
+		}
+		const client = botClient(this.env);
+		const saved =
+			client === undefined
+				? undefined
+				: await client.customer.getCustomerByPhone
+						.query({ phone: Number(phone) }, { signal: withTimeout() })
+						.catch(() => undefined);
+		const address = saved?.address?.trim() || undefined;
+		return {
+			address,
+			phone,
+			priorSnippets: address ? undefined : input.priorSnippets,
+		};
+	}
+
+	private async syncCustomerAddress(phone: string, address: string): Promise<void> {
+		const client = botClient(this.env);
+		if (client === undefined || !PHONE_RE.test(phone) || address.trim().length < 6) {
+			return;
+		}
+		const phoneNum = Number(phone);
+		const existing = await client.customer.getCustomerByPhone
+			.query({ phone: phoneNum }, { signal: withTimeout() })
+			.catch(() => undefined);
+		if (existing === undefined) {
+			await client.customer.addUser
+				.mutate({ address: address.trim(), phone: phoneNum }, { signal: withTimeout() })
+				.catch(() => {});
+		} else if (!existing.address || existing.address.trim().length < 6) {
+			await client.customer.updateCustomer
+				.mutate({ address: address.trim(), phone: phoneNum }, { signal: withTimeout() })
+				.catch(() => {});
+		}
 	}
 
 	// Keeps one pending draft per (chat, phone, quoted total) for orders Mom quoted in
@@ -783,6 +922,7 @@ export class OrderBridge extends Agent<Env> {
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 		bankAmount?: number,
+		knownCustomer?: KnownCustomerProfile,
 	): Promise<Map<ExtractedOrder, string>> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
 		const now = Date.now();
@@ -790,9 +930,12 @@ export class OrderBridge extends Agent<Env> {
 		const keep = new Set<string>();
 		const imported = new Map<ExtractedOrder, string>();
 		for (const order of orders) {
-			const draft = draftFromOrder(order, messages, byId, now);
+			const draft = draftFromOrder(order, messages, byId, now, knownCustomer);
 			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
 				continue;
+			}
+			if (draft.address !== knownCustomer?.address) {
+				await this.syncCustomerAddress(draft.phone, draft.address);
 			}
 			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal ?? draftCatalogTotal(draft)}`;
 			const itemsJson = JSON.stringify(draft.items);
@@ -902,11 +1045,12 @@ export class OrderBridge extends Agent<Env> {
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
 		importedOrders: Map<ExtractedOrder, string>,
+		knownCustomer?: KnownCustomerProfile,
 	): Promise<void> {
 		const now = Date.now();
 		const keepKeys = new Set<string>();
 		for (const order of orders) {
-			const candidate = this.extractPaymentEvidence(conversationId, messages, order);
+			const candidate = this.extractPaymentEvidence(conversationId, messages, order, knownCustomer);
 			if (candidate === undefined || this.isEvidenceReconciled(candidate.evidenceKey)) {
 				continue;
 			}
@@ -1021,6 +1165,7 @@ export class OrderBridge extends Agent<Env> {
 		conversationId: string,
 		messages: Array<ChatMessage>,
 		order: ExtractedOrder,
+		knownCustomer?: KnownCustomerProfile,
 	):
 		| {
 				confirmedAtMs: number;
@@ -1031,10 +1176,10 @@ export class OrderBridge extends Agent<Env> {
 		  }
 		| undefined {
 		const confirmedMsg = confirmedAdminMessage(messages, order);
-		if (confirmedMsg === undefined || order.phone === null) {
+		if (confirmedMsg === undefined) {
 			return undefined;
 		}
-		const phone = normalizePhone(order.phone);
+		const phone = normalizePhone(order.phone ?? "") || normalizePhone(knownCustomer?.phone ?? "");
 		const observedAmount = order.paidAmount ?? order.quotedTotal;
 		if (!PHONE_RE.test(phone) || !isPositiveAmount(observedAmount)) {
 			return undefined;
@@ -1408,6 +1553,7 @@ export class OrderBridge extends Agent<Env> {
 	private async processConversation(input: {
 		accountId: string;
 		bankAmount?: number;
+		bankPhone?: string;
 		bypassHumanGate?: boolean;
 		catalog: Array<CatalogProduct>;
 		conversationId: string;
@@ -1426,21 +1572,32 @@ export class OrderBridge extends Agent<Env> {
 			WHERE conversation_id = ${input.conversationId}`;
 
 		const requireRecentHuman = input.managedByBot && input.bypassHumanGate !== true;
-		const { latestMsgId, messages, skippedHuman } = await this.fetchChatMessages(
-			input.accountId,
-			input.conversationId,
-			requireRecentHuman,
-			this.extractSince(input.conversationId),
-		);
+		const { latestMsgId, messages, priorPhone, priorPhoneAtMs, priorSnippets, skippedHuman } =
+			await this.fetchChatMessages(
+				input.accountId,
+				input.conversationId,
+				requireRecentHuman,
+				this.extractSince(input.conversationId),
+			);
 		const unchangedMsg =
 			!input.forceExtract && latestMsgId !== null && prev?.last_msg_id === latestMsgId;
 		if (skippedHuman || messages.length === 0 || unchangedMsg) {
 			return { changed: false, extracted: false };
 		}
 
+		const knownCustomer = await this.resolveKnownCustomer({
+			accountId: input.accountId,
+			bankPhone: input.bankPhone,
+			conversationId: input.conversationId,
+			customerName: input.customerName,
+			priorPhone,
+			priorPhoneAtMs,
+			priorSnippets,
+		});
 		const t0 = Date.now();
 		const { orders, usage } = await extractOrders({
 			catalog: input.catalog,
+			knownCustomer,
 			messages,
 			model: input.model,
 			reasoningEffort: "low",
@@ -1458,6 +1615,12 @@ export class OrderBridge extends Agent<Env> {
 		});
 
 		if (changed) {
+			await this.recordExtractedPhones(
+				input.accountId,
+				input.conversationId,
+				input.customerName,
+				orders,
+			);
 			if (input.managedByBot) {
 				const importedOrders = await this.saveManualDrafts(
 					input.conversationId,
@@ -1466,8 +1629,15 @@ export class OrderBridge extends Agent<Env> {
 					messages,
 					orders,
 					input.bankAmount,
+					knownCustomer,
 				);
-				await this.reconcilePaidOrders(input.conversationId, messages, orders, importedOrders);
+				await this.reconcilePaidOrders(
+					input.conversationId,
+					messages,
+					orders,
+					importedOrders,
+					knownCustomer,
+				);
 			}
 			this.logBridgeShadow({
 				conversationId: input.conversationId,
@@ -1479,5 +1649,25 @@ export class OrderBridge extends Agent<Env> {
 			});
 		}
 		return { changed, extracted: true };
+	}
+
+	private async recordExtractedPhones(
+		accountId: string,
+		conversationId: string,
+		customerName: string,
+		orders: Array<ExtractedOrder>,
+	): Promise<void> {
+		const phones = new Set(
+			orders.map((o) => normalizePhone(o.phone ?? "")).filter((p) => PHONE_RE.test(p)),
+		);
+		if (phones.size === 0) {
+			return;
+		}
+		const ingress = await getAgentByName(this.env.Ingress, "default");
+		for (const phone of phones) {
+			await ingress
+				.recordPhoneConversation({ accountId, conversationId, customerName, phone })
+				.catch(() => {});
+		}
 	}
 }
