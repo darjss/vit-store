@@ -27,6 +27,12 @@ export type CatalogProduct = {
 
 export type ReasoningEffort = "high" | "low" | "medium" | "none";
 
+export type KnownCustomerProfile = {
+	address?: string;
+	phone: string;
+	priorSnippets?: Array<string>;
+};
+
 const extractedOrderSchema = v.strictObject({
 	address: v.nullable(v.string()),
 	adminConfirmedPayment: v.boolean(),
@@ -71,11 +77,11 @@ const instructions = (
 ) => `You read a Facebook Messenger chat from "Amerik huns baraa", a Mongolian shop that sells imported vitamins and supplements. ADMIN messages are the shop's admin typing by hand. CUSTOMER messages are the buyer. Messages are numbered #0, #1, ... and photos follow the message they belong to. Messages marked "[empty]" had no captured text or photo (often a thumbs-up, sticker, or an uncaptured historical attachment).
 
 Return every confirmed order in the chat. An order is confirmed when all three hold:
-1. The customer gave a phone number.
-2. The customer gave a delivery address, or clearly chose pick-up.
+1. The customer gave a phone number (or a Known repeat customer profile is provided above the messages and the customer confirmed a repeat order without re-typing it).
+2. The customer gave a delivery address, clearly chose pick-up, or is a known repeat customer confirming a repeat order without giving a new address.
 3. The admin agreed to take the order: either replied after phone and address were given (said za/ok/болсон, scheduled delivery, quoted a total, or sent bank details), OR agreed beforehand by asking for the customer's address and phone ("hayag utsaa uldeegeerei") and the customer then provided both.
 
-Questions, price checks, and chats where phone or address/pick-up is missing are not orders. Return {"orders": []} for them. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents. Swapping or returning a product from an earlier order is not a new order.
+Questions, price checks, and chats where phone or address/pick-up is missing are not orders. Never invent an order just because a repeat customer profile is provided — the recent messages must still clearly confirm a new order. Return {"orders": []} for non-orders. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents. Swapping or returning a product from an earlier order is not a new order.
 
 Fields:
 - confirmedAtMsg: the message number of the first admin agreement after phone and address are both in the chat. If the admin agreed beforehand (e.g. asked for address and phone) and never sent a text reply after both were given, use the customer message that completed phone and address.
@@ -89,7 +95,7 @@ Fields:
 - quotedAtMsg: the message number where the admin stated quotedTotal (the last one if restated), or null when quotedTotal is null.
 - deliveryFee: the delivery fee in the quote in ₮, or null.
 - phone: the delivery phone, digits only (first phone if the customer gave two).
-- address: the delivery address, shortened to one line, as written.
+- address: the delivery address, shortened to one line, as written. Leave null when pickup is true, even if a saved address is on file.
 - pickup: true if the customer picks it up.
 - paymentSent: true ONLY when the full order is paid — after the order the customer says they paid the full amount, sends a bank transfer screenshot for the full total, sends a StorePay / zary.mn confirmation or delivery code ("Baraa huleeltseh kod"), OR sends an "[empty]" message right after bank details that is clearly a payment receipt (followed by customer thanks and admin "Za bayarlalaa", with no later payment reminder). If the customer only paid a partial amount / deposit (e.g. "250k hiichihlee", "daraa ni 135", or admin still chasing an unpaid remainder), set paymentSent to false and put the paid portion in paidAmount. paymentSentMsg is the message number of the full-payment proof/statement (null if only partially paid or unpaid).
 - adminConfirmedPayment: true ONLY when an ADMIN message after the customer's full payment/receipt explicitly acknowledges receiving payment (e.g. "За баярлалаа", "Орлоо", "Хүлээж авлаа", "Баярлалаа", or confirming shipment/completion right after a receipt, with no later payment reminder). Plain customer claims ("шилжүүлчихлээ") or customer screenshots without a subsequent ADMIN acknowledgement MUST have adminConfirmedPayment: false. adminConfirmedPaymentMsg is that ADMIN message number (null when adminConfirmedPayment is false).
@@ -104,13 +110,37 @@ ${catalog.map(formatCatalogRow).join("\n")}`;
 const ubTime = (iso: string) =>
 	new Date(new Date(iso).getTime() + 8 * 3_600_000).toISOString().slice(5, 16).replace("T", " ");
 
-const chatContent = (messages: Array<ChatMessage>): UserContent =>
-	messages.flatMap((m, i) => {
-		const body = m.text || (m.photos.length > 0 ? "" : "[empty]");
+const knownCustomerPrefix = (profile: KnownCustomerProfile): string => {
+	const lines = [
+		"Known repeat customer on file (from earlier chat/orders — use ONLY if they confirm a new order below without re-typing phone/address; prefer newer values if they give them):",
+		`- phone: ${profile.phone}`,
+	];
+	if (profile.address) {
+		lines.push(`- saved_address: ${profile.address}`);
+	}
+	if (profile.priorSnippets && profile.priorSnippets.length > 0) {
+		lines.push("- earlier customer messages (for address reference only, NOT a new order):");
+		for (const snippet of profile.priorSnippets) {
+			lines.push(`  > ${snippet}`);
+		}
+	}
+	return lines.join("\n");
+};
+
+const chatContent = (
+	messages: Array<ChatMessage>,
+	knownCustomer?: KnownCustomerProfile,
+): UserContent => {
+	const prefix: UserContent =
+		knownCustomer === undefined
+			? []
+			: [{ text: knownCustomerPrefix(knownCustomer), type: "text" as const }];
+	const body: UserContent = messages.flatMap((m, i) => {
+		const text = m.text || (m.photos.length > 0 ? "" : "[empty]");
 		const photoTag = m.photos.length > 0 ? ` [${m.photos.length} photo]` : "";
 		return [
 			{
-				text: `#${i} ${ubTime(m.at)} ${m.direction === "incoming" ? "CUSTOMER" : "ADMIN"}: ${body}${photoTag}`,
+				text: `#${i} ${ubTime(m.at)} ${m.direction === "incoming" ? "CUSTOMER" : "ADMIN"}: ${text}${photoTag}`,
 				type: "text" as const,
 			},
 			...m.photos.map((p) => ({
@@ -120,6 +150,8 @@ const chatContent = (messages: Array<ChatMessage>): UserContent =>
 			})),
 		];
 	});
+	return [...prefix, ...body];
+};
 
 const normalizePhone = (phone: string | null): string | null => {
 	if (phone === null) {
@@ -134,13 +166,14 @@ const normalizePhone = (phone: string | null): string | null => {
 
 export const extractOrders = async (input: {
 	catalog: Array<CatalogProduct>;
+	knownCustomer?: KnownCustomerProfile;
 	messages: Array<ChatMessage>;
 	model: LanguageModel;
 	reasoningEffort?: ReasoningEffort;
 }) => {
 	const effort = input.reasoningEffort ?? "low";
 	const { output, usage } = await generateText({
-		messages: [{ content: chatContent(input.messages), role: "user" }],
+		messages: [{ content: chatContent(input.messages, input.knownCustomer), role: "user" }],
 		model: input.model,
 		output: Output.object({ schema: valibotSchema(extractionSchema) }),
 		providerOptions: { openai: { reasoningEffort: effort } },

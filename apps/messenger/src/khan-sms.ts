@@ -49,6 +49,7 @@ const reconcileUnmatchedCredit = async (
 			amount,
 			conversationId: target.conversationId,
 			customerName: target.customerName,
+			phone,
 		});
 		return;
 	}

@@ -140,6 +140,36 @@ const adminTelegramTranscript = async (
 	return Response.json(await admin.adminTranscript());
 };
 
+const seedPhonesSchema = v.object({
+	entries: v.pipe(
+		v.array(
+			v.object({
+				accountId: v.pipe(v.string(), v.minLength(1)),
+				conversationId: v.pipe(v.string(), v.minLength(1)),
+				customerName: v.optional(v.string()),
+				phone: v.pipe(v.string(), v.regex(/^[6-9]\d{7}$/)),
+				updatedAt: v.pipe(v.number(), v.integer(), v.minValue(0)),
+			}),
+		),
+		v.maxLength(1000),
+	),
+});
+
+const adminIngress = async (request: Request, env: Env, url: URL): Promise<Response> => {
+	if (!bearerOk(request, env)) {
+		return new Response("unauthorized", { status: 401 });
+	}
+	if (url.pathname === "/admin/ingress/seed-phones" && request.method === "POST") {
+		const parsed = v.safeParse(seedPhonesSchema, await request.json().catch(() => null));
+		if (!parsed.success) {
+			return Response.json({ error: "invalid payload" }, { status: 400 });
+		}
+		const ingress = await getAgentByName(env.Ingress, "default");
+		return Response.json(await ingress.seedPhones(parsed.output.entries));
+	}
+	return new Response("not found", { status: 404 });
+};
+
 const adminBridge = async (request: Request, env: Env, url: URL): Promise<Response> => {
 	if (!bearerOk(request, env)) {
 		return new Response("unauthorized", { status: 401 });
@@ -160,6 +190,9 @@ const dispatchAdminRoute = (request: Request, env: Env, url: URL): Promise<Respo
 	}
 	if (url.pathname.startsWith("/admin/bridge/")) {
 		return adminBridge(request, env, url);
+	}
+	if (url.pathname.startsWith("/admin/ingress/")) {
+		return adminIngress(request, env, url);
 	}
 	if (url.pathname.startsWith("/admin/resolve-zone")) {
 		return adminResolveZone(request, env, url);

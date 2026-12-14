@@ -3,6 +3,7 @@ import { Agent, getAgentByName } from "agents";
 import { createChatSdkState } from "agents/chat-sdk";
 import { Chat, type Message } from "chat";
 import { admit, type ZernioMessageEvent } from "./admit";
+import { phonesInText } from "./cart";
 import type { Conversation } from "./conversation";
 import { type InboundItem, normalizeInboundItem } from "./conversation";
 import type { Env } from "./env";
@@ -32,7 +33,13 @@ export type ResolvedPhoneConversation = {
 	threadId: string;
 };
 
-const EIGHT_DIGIT_PHONE_RE = /(?<!\d)\d{8}(?!\d)/g;
+export type SeedPhoneEntry = {
+	accountId: string;
+	conversationId: string;
+	customerName?: string;
+	phone: string;
+	updatedAt: number;
+};
 
 const parseThreadParts = (
 	threadId: string,
@@ -252,7 +259,7 @@ export class Ingress extends Agent<Env> {
 		text: string;
 		threadId: string;
 	}): number {
-		const phones = new Set(input.text.match(EIGHT_DIGIT_PHONE_RE) ?? []);
+		const phones = new Set(phonesInText(input.text));
 		for (const phone of phones) {
 			void this.sql`
 				INSERT INTO phone_threads (
@@ -501,6 +508,65 @@ export class Ingress extends Agent<Env> {
 			}
 		}
 		return undefined;
+	}
+
+	resolveConversationPhone(conversationId: string): string | undefined {
+		const row = this.sql<{ phone: string }>`
+			SELECT phone FROM phone_threads
+			WHERE platform_conversation_id = ${conversationId} OR conversation_id = ${conversationId}
+			ORDER BY updated_at DESC LIMIT 1`[0];
+		return row?.phone;
+	}
+
+	recordPhoneConversation(input: {
+		accountId: string;
+		conversationId: string;
+		customerName?: string;
+		phone: string;
+		updatedAt?: number;
+	}): void {
+		if (!/^[6-9]\d{7}$/.test(input.phone)) {
+			return;
+		}
+		const resolved = this.resolveThread(input.conversationId);
+		const threadId = resolved.threadId ?? `zernio:${input.accountId}:${input.conversationId}`;
+		const parsed = parseThreadParts(threadId);
+		const conversationId = parsed?.conversationId ?? input.conversationId;
+		const platformConversationId =
+			resolved.platformConversationId ??
+			(/^\d+$/.test(input.conversationId) ? input.conversationId : null);
+		const customerName = input.customerName?.trim() || resolved.customerName || null;
+		const updatedAt = input.updatedAt ?? Date.now();
+		void this.sql`
+			INSERT INTO phone_threads (
+				phone, thread_id, conversation_id, platform_conversation_id, customer_name, updated_at
+			) VALUES (
+				${input.phone}, ${threadId}, ${conversationId},
+				${platformConversationId}, ${customerName}, ${updatedAt}
+			)
+			ON CONFLICT (phone) DO UPDATE SET
+				thread_id = excluded.thread_id,
+				conversation_id = excluded.conversation_id,
+				platform_conversation_id = CASE
+					WHEN phone_threads.thread_id = excluded.thread_id
+						THEN COALESCE(excluded.platform_conversation_id, phone_threads.platform_conversation_id)
+					ELSE excluded.platform_conversation_id
+				END,
+				customer_name = COALESCE(excluded.customer_name, phone_threads.customer_name),
+				updated_at = excluded.updated_at
+			WHERE excluded.updated_at >= phone_threads.updated_at`;
+	}
+
+	seedPhones(entries: Array<SeedPhoneEntry>) {
+		let seeded = 0;
+		for (const entry of entries) {
+			if (!/^[6-9]\d{7}$/.test(entry.phone)) {
+				continue;
+			}
+			this.recordPhoneConversation(entry);
+			seeded++;
+		}
+		return { seeded };
 	}
 
 	recordOrderThread(input: { orderNumber: string; phone?: string; threadId: string }): void {
