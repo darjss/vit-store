@@ -41,7 +41,9 @@ export const storev2 = await Astro<StoreBindings>("front", {
 	// Wrap the official Astro handler to expose a private cache-purge RPC method;
 	// the wrapper imports dist/server/entry.mjs after the build completes.
 	adopt: true,
-	assets: "dist/client",
+	// The shop is closed: every request hits worker.mjs first so prerendered
+	// pages can't slip past the closed page.
+	assets: { directory: "dist/client", run_worker_first: true },
 	bindings: {
 		// Reference the already-deployed server Worker by physical service name.
 		// Importing server/alchemy here causes store deploys to evaluate/deploy the

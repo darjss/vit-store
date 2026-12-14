@@ -12,9 +12,27 @@ function isCacheTag(tag) {
 	return tag === String(tag) && CACHE_TAG.test(tag);
 }
 
+/**
+ * The shop is closed. Every page shows /closed/ with a 503. Build assets, public
+ * files, the API proxy, and payment and order pages stay up so paid orders finish.
+ */
+const OPEN_PATH = /^\/(?:_astro|_image|trpc|pay|payment|order|og)(?:\/|$)|\.[a-z0-9]+$/i;
+
 export default class Storefront extends WorkerEntrypoint {
-	fetch(request) {
-		return astro.fetch(request, this.env, this.ctx);
+	async fetch(request) {
+		if (OPEN_PATH.test(new URL(request.url).pathname)) {
+			return astro.fetch(request, this.env, this.ctx);
+		}
+		const page = await this.env.ASSETS.fetch(new URL("/closed/", request.url));
+		return new Response(page.body, {
+			headers: {
+				"Cache-Control": "no-store",
+				"Cloudflare-CDN-Cache-Control": "no-store",
+				"Content-Type": "text/html; charset=utf-8",
+				"Retry-After": "86400",
+			},
+			status: 503,
+		});
 	}
 
 	async purgeCache(tags) {
