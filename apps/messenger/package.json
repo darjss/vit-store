@@ -9,7 +9,9 @@
 		"deploy": "wrangler deploy"
 	},
 	"dependencies": {
+		"@ai-sdk/anthropic": "4.0.121",
 		"@ai-sdk/openai": "^4.0.123",
+		"@ai-sdk/openai-compatible": "^3.0.106",
 		"@ai-sdk/valibot": "^3.0.83",
 		"@cloudflare/codemode": "^0.5.6",
 		"@trpc/client": "catalog:",

@@ -29,9 +29,11 @@ PAYMENT_WATCH_SECONDS=
 PAYMENT_WATCH_SLOW_SECONDS=
 # Inbox recovery tick (seconds). Default 120.
 INBOX_RECOVER_SECONDS=
+# Customer replies use Anthropic directly. Admin and OrderBridge use the OpenAI proxy.
+ANTHROPIC_API_KEY=
+MODEL=claude-haiku-5-5
 OPENAI_API_KEY=
 OPENAI_BASE_URL=
-MODEL=gpt-6-luna
 # Photo hosts the worker may fetch (".suffix" or exact host). Default .fbcdn.net,.fbsbx.com.
 # The local eval adds 127.0.0.1 to serve export photos.
 PHOTO_HOSTS=
