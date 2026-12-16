@@ -529,9 +529,10 @@ export class Conversation extends Agent<Env> {
 		if (tapPayload !== undefined) {
 			return { kind: "tap", payload: tapPayload };
 		}
-		if (this.shouldAffirmativeConfirm(item, queueEmpty)) {
+		if (this.shouldAffirmativeConfirm(item, queueEmpty, row)) {
 			return { kind: "affirmative_confirm" };
 		}
+		this.store.clearLastOutbound();
 		return { item, kind: "model" };
 	}
 
@@ -641,12 +642,13 @@ export class Conversation extends Agent<Env> {
 		return this.sendFollowupAlert(row, item, "human_pause_bank_sent");
 	}
 
-	private shouldAffirmativeConfirm(item: InboundItem, queueEmpty: boolean): boolean {
+	private shouldAffirmativeConfirm(item: InboundItem, queueEmpty: boolean, row: InboxRow): boolean {
 		return (
 			queueEmpty &&
 			(item.attachments ?? []).length === 0 &&
-			this.store.canAffirmativeConfirm() &&
-			isAffirmativeConfirm(item.text)
+			this.store.isConfirmationQuote(quotedMessageIdOf(item)) &&
+			isAffirmativeConfirm(item.text) &&
+			this.store.canConfirm(row)
 		);
 	}
 
@@ -657,7 +659,7 @@ export class Conversation extends Agent<Env> {
 		} else if (action.kind === "claim") {
 			await claimTransfer(io, row.event_id, action.paymentNumber);
 		} else if (action.kind === "affirmative_confirm") {
-			await confirmOrder(io, row.event_id, this.store.checkout().revision, "text");
+			await confirmOrder(io, row, this.store.checkout().revision, "text");
 		}
 	}
 
@@ -890,10 +892,7 @@ export class Conversation extends Agent<Env> {
 			onSearch: (hits) => this.detectAdPivot(adProducts, hits),
 			pendingPayments: () => this.store.pendingPayments(),
 			recentCustomerTexts: () => this.store.recentCustomerTexts(25),
-			saveDelivery: (patch) => {
-				this.store.saveDelivery(patch);
-				this.store.setMeta("delivery_source", "user");
-			},
+			saveDelivery: (patch) => this.store.saveDelivery(patch),
 		};
 		const tools = createTools(this.env, toolDeps, adProducts) satisfies ToolSet;
 		const stepMs: Array<number> = [];
@@ -1022,18 +1021,21 @@ export class Conversation extends Agent<Env> {
 		this.recordReplySignature(reply);
 		if (shown.length > 0) {
 			this.store.markSeen(shown);
-			if (shown.length === 1 && shown[0] !== undefined) {
-				this.store.setMeta("last_shown_product_id", String(shown[0]));
-			} else {
-				this.store.deleteMeta("last_shown_product_id");
-			}
 		}
-		if (reply?.action === "confirm") {
+		if (reply?.action === "confirm" && this.shouldSendSummary(reply, shown)) {
 			await sendConfirmOrNeed(io, `${turnId}:confirm`);
 		} else {
 			this.store.clearLastOutbound();
 		}
 		return reply === undefined ? "no_reply" : "sent";
+	}
+
+	private shouldSendSummary(reply: ReplyResult, shown: Array<number>) {
+		const lines = this.store.cartLines();
+		if (shown.length > 0) {
+			return shown.every((id) => lines.some((line) => line.productId === id));
+		}
+		return lines.length > 0 || !reply.text?.trim();
 	}
 
 	private isRecentDuplicateReply(reply: ReplyResult | undefined): boolean {

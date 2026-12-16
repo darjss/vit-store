@@ -1,5 +1,5 @@
-import { isOutOfUbZuslanAddress, type ZoneResolutionWire } from "@vit/shared";
-import { bankTransfer } from "@vit/shared/constants";
+import { isOutOfUbZuslanAddress, orderStatusLabels, type ZoneResolutionWire } from "@vit/shared";
+import { bankTransfer, deliveryFee } from "@vit/shared/constants";
 import { getAgentByName } from "agents";
 import type { Admin } from "./admin/admin";
 import {
@@ -18,12 +18,15 @@ import type { ConversationIO } from "./conversation-io";
 import { PAYMENT_DEADLINE_MS } from "./conversation-payments";
 import type { Checkout, InboxRow, Payment } from "./conversation-store";
 import {
+	ALREADY_PAID,
 	ASK_PRODUCT,
 	CART_CHANGED,
 	CART_EMPTY,
+	CONFIRM_PROMPT,
 	DELIVERY_INFO,
 	EDIT_PROMPT,
 	ERROR,
+	formatConfirmSummary,
 	formatItemSelected,
 	formatOrderCreated,
 	mnt,
@@ -93,23 +96,6 @@ const missingDeliveryField = (checkout: Checkout): MissingDeliveryField | undefi
 const needsDeliveryText = (missing: MissingDeliveryField): string =>
 	missing === "phone" ? NEEDS_PHONE : missing === "address" ? NEEDS_ADDRESS : NEEDS_DELIVERY;
 
-const resolveCartLines = async (io: ConversationIO): Promise<Array<CartLine>> => {
-	const lines = io.store.cartLines();
-	if (lines.length > 0) {
-		return lines;
-	}
-	const lastShown = Number(io.store.getMeta("last_shown_product_id") ?? "0");
-	if (!Number.isSafeInteger(lastShown) || lastShown <= 0 || !io.store.isProductKnown(lastShown)) {
-		return [];
-	}
-	try {
-		await cartReplace(io, [{ productId: lastShown, quantity: 1 }]);
-		return io.store.cartLines();
-	} catch {
-		return [];
-	}
-};
-
 const OUT_OF_ZONE_WARN =
 	"Энэ хаяг Улаанбаатарын хүргэлтийн бүсээс гадна байна (7 буудал / Толгойт / Ботаник / Яармаг хилээс гадна). Хүргэлтийн бүс доторх хаяг бичих эсвэл орон нутгийн унаанд тавиулах бол хэлээрэй.";
 
@@ -146,7 +132,6 @@ const evaluateCustomerZoneGate = async (
 ): Promise<CustomerZoneGateResult> => {
 	const alreadyWarned = io.store.getMeta("zone_gate_rev") === String(checkout.revision);
 	if (!checkout.countryside && !alreadyWarned && isOutOfUbZuslanAddress(checkout.address)) {
-		io.store.setMeta("zone_gate_rev", String(checkout.revision));
 		return { warning: OUT_OF_ZONE_WARN };
 	}
 	const resolved = await resolveCheckoutZone(io, checkout.address, checkout.phone);
@@ -155,11 +140,9 @@ const evaluateCustomerZoneGate = async (
 	}
 	if (!checkout.countryside && !alreadyWarned) {
 		if (resolved.mode === "out_of_zone") {
-			io.store.setMeta("zone_gate_rev", String(checkout.revision));
 			return { warning: OUT_OF_ZONE_WARN };
 		}
 		if (resolved.lane === "RED" && resolved.mode === "needs_clarification") {
-			io.store.setMeta("zone_gate_rev", String(checkout.revision));
 			return { warning: NEEDS_LANDMARK_WARN };
 		}
 	}
@@ -169,7 +152,10 @@ const evaluateCustomerZoneGate = async (
 };
 
 export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promise<void> => {
-	const lines = await resolveCartLines(io);
+	if (!io.store.outboxHas(key)) {
+		io.store.clearLastOutbound();
+	}
+	const lines = io.store.cartLines();
 	if (lines.length === 0) {
 		await io.sendPart(key, { message: CART_EMPTY });
 		return;
@@ -184,25 +170,29 @@ export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promis
 		await io.sendPart(key, { message: NEEDS_APT });
 		return;
 	}
-	if (io.store.getMeta("delivery_source") !== "user") {
-		await io.sendPart(key, {
-			message: `Өмнөх хаяг (${checkout.address}, ${checkout.phone}) руугаа авах уу?`,
-		});
-		io.store.recordConfirmSent(checkout.revision);
-		return;
-	}
-	const existing = io.store.paymentByRevision(checkout.revision);
-	if (existing !== undefined) {
-		await sendOrderCreated(io, existing, `${key}:order`, lines);
-		return;
-	}
-	const readyCheckout = { ...checkout, address: checkout.address, phone: checkout.phone };
-	const gate = await evaluateCustomerZoneGate(io, readyCheckout);
-	if (gate.warning !== undefined) {
-		await io.sendPart(`${key}:zone_gate`, { message: gate.warning });
-		return;
-	}
-	await createOrder(io, key, readyCheckout, lines, gate.greenZoneId);
+	await io.sendPart(
+		key,
+		{
+			message: formatConfirmSummary({
+				address: checkout.address,
+				items: lines,
+				note: checkout.note,
+				phone: checkout.phone,
+			}),
+		},
+		(id) => io.store.recordConfirmSent(checkout.revision, id),
+	);
+	await io.sendPart(
+		`${key}:btn`,
+		{
+			buttons: [
+				{ payload: `order_confirm:${checkout.revision}`, title: "✅ Захиалах", type: "postback" },
+				{ payload: `order_edit:${checkout.revision}`, title: "✏️ Засах", type: "postback" },
+			],
+			message: CONFIRM_PROMPT,
+		},
+		(id) => io.store.setMeta("prompt_id", id ?? ""),
+	);
 };
 
 const sendOrderCreated = async (
@@ -224,7 +214,25 @@ const sendOrderCreated = async (
 	});
 };
 
-// One Telegram card per bot order, once the bot has the product, address and phone.
+const resendOrderStatus = async (io: ConversationIO, row: Payment, key: string) => {
+	if (row.status === "pending" && !row.claimed) {
+		await sendOrderCreated(io, row, `${key}:order`);
+		return;
+	}
+	const status =
+		row.status === "success"
+			? ALREADY_PAID
+			: row.status === "cancelled"
+				? orderStatusLabels.cancelled
+				: row.status === "expired"
+					? "Төлбөрийн хугацаа дууссан"
+					: row.status === "failed"
+						? "Төлбөр амжилтгүй"
+						: ERROR;
+	await io.sendPart(`${key}:status`, { message: `№${row.orderNumber} · ${status}` });
+};
+
+// One Telegram card per bot order, once the customer confirms the summary.
 const notifyBotOrder = async (
 	io: ConversationIO,
 	key: string,
@@ -254,32 +262,52 @@ const notifyBotOrder = async (
 
 const createOrder = async (
 	io: ConversationIO,
-	key: string,
+	confirmation: InboxRow,
 	checkout: Checkout & { address: string; phone: string },
 	lines: Array<CartLine>,
-	prefetchedGreenZoneId?: number,
 ): Promise<void> => {
+	const key = confirmation.event_id;
 	try {
-		const resolvedZone =
-			prefetchedGreenZoneId !== undefined
-				? prefetchedGreenZoneId
-				: await resolveCheckoutZone(io, checkout.address, checkout.phone).then((r) =>
-						r !== null && r.lane === "GREEN" && r.recommendedZoneId !== null
-							? r.recommendedZoneId
-							: undefined,
-					);
-		const res = await storeClient(io.env).order.addOrder.mutate(
-			{
-				address: checkout.address,
-				addressZoneId: resolvedZone,
-				notes: checkout.note,
-				payAfterDelivery: !checkout.countryside,
-				paymentProvider: "transfer",
-				phoneNumber: checkout.phone,
-				products: lines.map((l) => ({ productId: l.productId, quantity: l.qty })),
-			},
-			{ signal: withTimeout() },
-		);
+		const gate = await evaluateCustomerZoneGate(io, checkout);
+		if (!io.store.canConfirm(confirmation)) {
+			io.tapLog("order_confirm", "invalidated");
+			return;
+		}
+		if (gate.warning !== undefined) {
+			await io.sendPart(`${key}:zone_gate`, { message: gate.warning });
+			io.store.setMeta("zone_gate_rev", String(checkout.revision));
+			io.store.clearLastOutbound();
+			return;
+		}
+		const res = await storeClient(io.env)
+			.order.addOrder.mutate(
+				{
+					address: checkout.address,
+					addressZoneId: gate.greenZoneId,
+					expectedTotal: lines.reduce((sum, line) => sum + line.qty * line.price, deliveryFee),
+					notes: checkout.note,
+					payAfterDelivery: !checkout.countryside,
+					paymentProvider: "transfer",
+					phoneNumber: checkout.phone,
+					products: lines.map((l) => ({ productId: l.productId, quantity: l.qty })),
+				},
+				{ signal: withTimeout() },
+			)
+			.catch((error: Error) => {
+				if (error.message === "checkout_total_changed") {
+					return null;
+				}
+				throw error;
+			});
+		if (res === null) {
+			await cartReplace(
+				io,
+				lines.map((line) => ({ productId: line.productId, quantity: line.qty })),
+			);
+			await io.sendPart(`${key}:changed`, { message: CART_CHANGED });
+			await sendConfirmOrNeed(io, `${key}:updated`);
+			return;
+		}
 		if (res.paymentNumber === null) {
 			throw new Error("no_payment_number");
 		}
@@ -301,8 +329,6 @@ const createOrder = async (
 		io.recordOrderThread(res.orderNumber, checkout.phone);
 		io.store.clearCart();
 		io.store.clearLastOutbound();
-		io.store.deleteMeta("delivery_source");
-		io.store.deleteMeta("last_shown_product_id");
 		await sendOrderCreated(io, row, `${key}:order`, lines);
 		await notifyBotOrder(io, `${key}:order_tg`, checkout, row, lines);
 		log({
@@ -334,24 +360,25 @@ const createOrder = async (
 
 export const confirmOrder = async (
 	io: ConversationIO,
-	key: string,
+	row: InboxRow,
 	revision: number,
 	source: "button" | "text",
 ): Promise<void> => {
+	const key = row.event_id;
 	const existing = io.store.paymentByRevision(revision);
 	if (existing !== undefined) {
-		await sendOrderCreated(io, existing, `${key}:order`);
+		await resendOrderStatus(io, existing, key);
 		io.tapLog(`order_confirm_${source}`, "resent");
 		return;
 	}
 	const checkout = io.store.checkout();
-	if (revision !== checkout.revision) {
+	const lines = io.store.cartLines();
+	if (revision !== checkout.revision || !io.store.canConfirm(row)) {
 		await io.sendPart(`${key}:tap`, { message: CART_CHANGED });
 		await sendConfirmOrNeed(io, `${key}:confirm`);
 		io.tapLog(`order_confirm_${source}`, "stale");
 		return;
 	}
-	const lines = io.store.cartLines();
 	if (lines.length === 0) {
 		await io.sendPart(`${key}:tap`, { message: CART_EMPTY });
 		io.tapLog(`order_confirm_${source}`, "empty");
@@ -368,7 +395,7 @@ export const confirmOrder = async (
 	}
 	await createOrder(
 		io,
-		key,
+		row,
 		{ ...checkout, address: checkout.address, phone: checkout.phone },
 		lines,
 	);
@@ -518,9 +545,10 @@ export const handleTap = async (
 ): Promise<void> => {
 	const confirmRev = parseOrderConfirmPayload(payload);
 	if (confirmRev !== undefined) {
-		await confirmOrder(io, row.event_id, confirmRev, "button");
+		await confirmOrder(io, row, confirmRev, "button");
 		return;
 	}
+	io.store.clearLastOutbound();
 	const editRev = parseOrderEditPayload(payload);
 	if (editRev !== undefined) {
 		await orderEditTap(io, row.event_id, editRev);

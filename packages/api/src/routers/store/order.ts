@@ -57,7 +57,11 @@ function normalizeCartProducts(products: Array<{ productId: number; quantity: nu
 	}));
 }
 
-async function prepareOrderCheckout(ctx: Context, normalizedProducts: Array<CartLine>) {
+async function prepareOrderCheckout(
+	ctx: Context,
+	normalizedProducts: Array<CartLine>,
+	expectedTotal?: number,
+) {
 	if (normalizedProducts.length === 0) {
 		throw new TRPCError({
 			code: "BAD_REQUEST",
@@ -95,7 +99,11 @@ async function prepareOrderCheckout(ctx: Context, normalizedProducts: Array<Cart
 	const productsTotal = normalizedProducts.reduce((acc, item) => {
 		return acc + (productById.get(item.productId)?.price ?? 0) * item.quantity;
 	}, 0);
-	return { productById, total: productsTotal + deliveryFee };
+	const total = productsTotal + deliveryFee;
+	if (expectedTotal !== undefined && expectedTotal !== total) {
+		throw new TRPCError({ code: "CONFLICT", message: "checkout_total_changed" });
+	}
+	return { productById, total };
 }
 
 type CheckoutTx = Parameters<Parameters<Context["db"]["transaction"]>[0]>[0];
@@ -175,6 +183,10 @@ async function reuseMatchingCheckout(
 	openPayment: NonNullable<Awaited<ReturnType<typeof loadPendingCheckout>>["openPayment"]>,
 	opts: { payAfterDelivery: boolean; provider: "qpay" | "transfer" },
 ) {
+	const total = openPayment.amount ?? pendingOrder.total;
+	if (input.expectedTotal !== undefined && total !== input.expectedTotal) {
+		throw new TRPCError({ code: "CONFLICT", message: "pending_checkout_total_changed" });
+	}
 	const baseUpdate = {
 		address: input.address,
 		addressZoneId: input.addressZoneId ?? pendingOrder.addressZoneId,
@@ -196,7 +208,7 @@ async function reuseMatchingCheckout(
 		orderNumber: pendingOrder.orderNumber,
 		paymentNumber: openPayment.paymentNumber,
 		reused: true as const,
-		total: openPayment.amount ?? pendingOrder.total,
+		total,
 	};
 }
 
@@ -435,7 +447,11 @@ export const order = router({
 		const startTime = performance.now();
 		try {
 			const normalizedProducts = normalizeCartProducts(input.products);
-			const { productById, total } = await prepareOrderCheckout(ctx, normalizedProducts);
+			const { productById, total } = await prepareOrderCheckout(
+				ctx,
+				normalizedProducts,
+				input.expectedTotal,
+			);
 			const orderNumber = generateOrderNumber();
 			const paymentNumberGenerated = generatePaymentNumber();
 			const customerPhone = Number(input.phoneNumber);

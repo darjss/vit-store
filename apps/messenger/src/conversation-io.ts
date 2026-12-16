@@ -30,7 +30,11 @@ export type ConversationIO = {
 	markAdPivoted(): void;
 	recordOrderThread(orderNumber: string, phone?: string): void;
 	sendCards(ids: Array<number>, key: string): Promise<boolean>;
-	sendPart(key: string, body: Omit<ZernioSendBody, "accountId">): Promise<void>;
+	sendPart(
+		key: string,
+		body: Omit<ZernioSendBody, "accountId">,
+		onSent?: (id: string | null) => void,
+	): Promise<void>;
 	store: ConversationStore;
 	tapLog(kind: string, outcome: string, paymentNumber?: string): void;
 	thread: string;
@@ -87,12 +91,13 @@ export const createConversationIO = (opts: {
 			}
 			return ok;
 		},
-		sendPart: async (key, body) => {
+		sendPart: async (key, body, onSent) => {
 			if (opts.store.outboxHas(key)) {
 				return;
 			}
-			await send(opts.env, conversationId, { accountId, ...body }, key);
+			const id = await send(opts.env, conversationId, { accountId, ...body }, key);
 			opts.store.markOutbox(key);
+			onSent?.(id);
 		},
 		store: opts.store,
 		tapLog: (kind, outcome, paymentNumber) => {
