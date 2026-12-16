@@ -299,6 +299,9 @@ export class ConversationStore {
 	}
 
 	setControlState(next: ThreadControl): void {
+		if (next.state !== "bot_active") {
+			this.clearLastOutbound();
+		}
 		writeControlState(this, next);
 	}
 
@@ -311,10 +314,18 @@ export class ConversationStore {
 		return Number.isFinite(last) && last > 0 && now - last < WINDOW_23H_MS;
 	}
 
-	recordConfirmSent(revision: number, now = Date.now()): void {
+	recordConfirmSent(revision: number, messageId: string | null): void {
 		this.setMeta("last_outbound", "order_summary");
 		this.setMeta("confirm_rev", String(revision));
-		this.setMeta("confirm_at", String(now));
+		this.setMeta("confirm_at", String(Date.now()));
+		this.setMeta("summary_id", messageId ?? "");
+		this.deleteMeta("prompt_id");
+	}
+
+	isConfirmationQuote(id: string | undefined) {
+		return (
+			id === undefined || id === this.getMeta("summary_id") || id === this.getMeta("prompt_id")
+		);
 	}
 
 	clearLastOutbound(): void {

@@ -646,6 +646,7 @@ export class Conversation extends Agent<Env> {
 		return (
 			queueEmpty &&
 			(item.attachments ?? []).length === 0 &&
+			this.store.isConfirmationQuote(quotedMessageIdOf(item)) &&
 			isAffirmativeConfirm(item.text) &&
 			this.store.canConfirm(row)
 		);
