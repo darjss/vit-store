@@ -21,9 +21,11 @@ import {
 	ASK_PRODUCT,
 	CART_CHANGED,
 	CART_EMPTY,
+	CONFIRM_PROMPT,
 	DELIVERY_INFO,
 	EDIT_PROMPT,
 	ERROR,
+	formatConfirmSummary,
 	formatItemSelected,
 	formatOrderCreated,
 	mnt,
@@ -93,23 +95,6 @@ const missingDeliveryField = (checkout: Checkout): MissingDeliveryField | undefi
 const needsDeliveryText = (missing: MissingDeliveryField): string =>
 	missing === "phone" ? NEEDS_PHONE : missing === "address" ? NEEDS_ADDRESS : NEEDS_DELIVERY;
 
-const resolveCartLines = async (io: ConversationIO): Promise<Array<CartLine>> => {
-	const lines = io.store.cartLines();
-	if (lines.length > 0) {
-		return lines;
-	}
-	const lastShown = Number(io.store.getMeta("last_shown_product_id") ?? "0");
-	if (!Number.isSafeInteger(lastShown) || lastShown <= 0 || !io.store.isProductKnown(lastShown)) {
-		return [];
-	}
-	try {
-		await cartReplace(io, [{ productId: lastShown, quantity: 1 }]);
-		return io.store.cartLines();
-	} catch {
-		return [];
-	}
-};
-
 const OUT_OF_ZONE_WARN =
 	"Энэ хаяг Улаанбаатарын хүргэлтийн бүсээс гадна байна (7 буудал / Толгойт / Ботаник / Яармаг хилээс гадна). Хүргэлтийн бүс доторх хаяг бичих эсвэл орон нутгийн унаанд тавиулах бол хэлээрэй.";
 
@@ -169,7 +154,8 @@ const evaluateCustomerZoneGate = async (
 };
 
 export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promise<void> => {
-	const lines = await resolveCartLines(io);
+	io.store.clearLastOutbound();
+	const lines = io.store.cartLines();
 	if (lines.length === 0) {
 		await io.sendPart(key, { message: CART_EMPTY });
 		return;
@@ -184,25 +170,22 @@ export const sendConfirmOrNeed = async (io: ConversationIO, key: string): Promis
 		await io.sendPart(key, { message: NEEDS_APT });
 		return;
 	}
-	if (io.store.getMeta("delivery_source") !== "user") {
-		await io.sendPart(key, {
-			message: `Өмнөх хаяг (${checkout.address}, ${checkout.phone}) руугаа авах уу?`,
-		});
-		io.store.recordConfirmSent(checkout.revision);
-		return;
-	}
-	const existing = io.store.paymentByRevision(checkout.revision);
-	if (existing !== undefined) {
-		await sendOrderCreated(io, existing, `${key}:order`, lines);
-		return;
-	}
-	const readyCheckout = { ...checkout, address: checkout.address, phone: checkout.phone };
-	const gate = await evaluateCustomerZoneGate(io, readyCheckout);
-	if (gate.warning !== undefined) {
-		await io.sendPart(`${key}:zone_gate`, { message: gate.warning });
-		return;
-	}
-	await createOrder(io, key, readyCheckout, lines, gate.greenZoneId);
+	await io.sendPart(key, {
+		message: formatConfirmSummary({
+			address: checkout.address,
+			items: lines,
+			note: checkout.note,
+			phone: checkout.phone,
+		}),
+	});
+	await io.sendPart(`${key}:btn`, {
+		buttons: [
+			{ payload: `order_confirm:${checkout.revision}`, title: "✅ Захиалах", type: "postback" },
+			{ payload: `order_edit:${checkout.revision}`, title: "✏️ Засах", type: "postback" },
+		],
+		message: CONFIRM_PROMPT,
+	});
+	io.store.recordConfirmSent(checkout.revision);
 };
 
 const sendOrderCreated = async (
@@ -254,24 +237,26 @@ const notifyBotOrder = async (
 
 const createOrder = async (
 	io: ConversationIO,
-	key: string,
+	confirmation: InboxRow,
 	checkout: Checkout & { address: string; phone: string },
 	lines: Array<CartLine>,
-	prefetchedGreenZoneId?: number,
 ): Promise<void> => {
+	const key = confirmation.event_id;
 	try {
-		const resolvedZone =
-			prefetchedGreenZoneId !== undefined
-				? prefetchedGreenZoneId
-				: await resolveCheckoutZone(io, checkout.address, checkout.phone).then((r) =>
-						r !== null && r.lane === "GREEN" && r.recommendedZoneId !== null
-							? r.recommendedZoneId
-							: undefined,
-					);
+		const gate = await evaluateCustomerZoneGate(io, checkout);
+		if (io.store.latestSeq() > confirmation.seq) {
+			io.store.clearLastOutbound();
+			return;
+		}
+		if (gate.warning !== undefined) {
+			io.store.clearLastOutbound();
+			await io.sendPart(`${key}:zone_gate`, { message: gate.warning });
+			return;
+		}
 		const res = await storeClient(io.env).order.addOrder.mutate(
 			{
 				address: checkout.address,
-				addressZoneId: resolvedZone,
+				addressZoneId: gate.greenZoneId,
 				notes: checkout.note,
 				payAfterDelivery: !checkout.countryside,
 				paymentProvider: "transfer",
@@ -301,8 +286,6 @@ const createOrder = async (
 		io.recordOrderThread(res.orderNumber, checkout.phone);
 		io.store.clearCart();
 		io.store.clearLastOutbound();
-		io.store.deleteMeta("delivery_source");
-		io.store.deleteMeta("last_shown_product_id");
 		await sendOrderCreated(io, row, `${key}:order`, lines);
 		await notifyBotOrder(io, `${key}:order_tg`, checkout, row, lines);
 		log({
@@ -334,10 +317,11 @@ const createOrder = async (
 
 export const confirmOrder = async (
 	io: ConversationIO,
-	key: string,
+	row: InboxRow,
 	revision: number,
 	source: "button" | "text",
 ): Promise<void> => {
+	const key = row.event_id;
 	const existing = io.store.paymentByRevision(revision);
 	if (existing !== undefined) {
 		await sendOrderCreated(io, existing, `${key}:order`);
@@ -345,13 +329,13 @@ export const confirmOrder = async (
 		return;
 	}
 	const checkout = io.store.checkout();
-	if (revision !== checkout.revision) {
+	const lines = io.store.cartLines();
+	if (revision !== checkout.revision || !io.store.canConfirm(row)) {
 		await io.sendPart(`${key}:tap`, { message: CART_CHANGED });
 		await sendConfirmOrNeed(io, `${key}:confirm`);
 		io.tapLog(`order_confirm_${source}`, "stale");
 		return;
 	}
-	const lines = io.store.cartLines();
 	if (lines.length === 0) {
 		await io.sendPart(`${key}:tap`, { message: CART_EMPTY });
 		io.tapLog(`order_confirm_${source}`, "empty");
@@ -368,7 +352,7 @@ export const confirmOrder = async (
 	}
 	await createOrder(
 		io,
-		key,
+		row,
 		{ ...checkout, address: checkout.address, phone: checkout.phone },
 		lines,
 	);
@@ -518,9 +502,10 @@ export const handleTap = async (
 ): Promise<void> => {
 	const confirmRev = parseOrderConfirmPayload(payload);
 	if (confirmRev !== undefined) {
-		await confirmOrder(io, row.event_id, confirmRev, "button");
+		await confirmOrder(io, row, confirmRev, "button");
 		return;
 	}
+	io.store.clearLastOutbound();
 	const editRev = parseOrderEditPayload(payload);
 	if (editRev !== undefined) {
 		await orderEditTap(io, row.event_id, editRev);

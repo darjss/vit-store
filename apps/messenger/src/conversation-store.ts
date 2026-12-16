@@ -12,7 +12,7 @@ export const CLAIM_STALE_MS = 90_000;
 export const CART_TTL_MS = 24 * 60 * 60_000;
 export const PAYMENT_WATCH_END_MS = 7 * 24 * 60 * 60_000;
 export const WINDOW_23H_MS = 23 * 60 * 60_000;
-export const CONFIRM_TEXT_TTL_MS = 30 * 60_000;
+const CONFIRM_TTL_MS = 30 * 60_000;
 
 export type TurnOutcome = {
 	handoff?: string;
@@ -312,7 +312,7 @@ export class ConversationStore {
 	}
 
 	recordConfirmSent(revision: number, now = Date.now()): void {
-		this.setMeta("last_outbound", "confirm");
+		this.setMeta("last_outbound", "order_summary");
 		this.setMeta("confirm_rev", String(revision));
 		this.setMeta("confirm_at", String(now));
 	}
@@ -321,13 +321,17 @@ export class ConversationStore {
 		this.deleteMeta("last_outbound");
 	}
 
-	canAffirmativeConfirm(now = Date.now()): boolean {
-		if (this.getMeta("last_outbound") !== "confirm") {
+	canConfirm(row: InboxRow, now = Date.now()): boolean {
+		if (this.getMeta("last_outbound") !== "order_summary") {
 			return false;
 		}
 		const rev = Number(this.getMeta("confirm_rev") ?? "-1");
 		const at = Number(this.getMeta("confirm_at") ?? "0");
-		return rev === this.checkout().revision && now - at < CONFIRM_TEXT_TTL_MS;
+		const event = v.parse(zernioMessageEventSchema, JSON.parse(row.payload));
+		const sentAt = Date.parse(event.message.sentAt ?? event.timestamp);
+		return (
+			rev === this.checkout().revision && row.at > at && sentAt > at && now - at < CONFIRM_TTL_MS
+		);
 	}
 
 	latestSeq(): number {
@@ -474,7 +478,11 @@ export class ConversationStore {
 
 	cartLines(): Array<CartLine> {
 		const cutoff = Date.now() - CART_TTL_MS;
-		void this.agent.sql`DELETE FROM cart WHERE added_at > 0 AND added_at < ${cutoff}`;
+		const expired = this.agent
+			.sql`DELETE FROM cart WHERE added_at > 0 AND added_at < ${cutoff} RETURNING product_id`;
+		if (expired.length > 0) {
+			this.bumpRevision();
+		}
 		return this.agent.sql<CartDbRow>`
 			SELECT product_id, qty, name, price, added_at FROM cart ORDER BY product_id`.map(toCartLine);
 	}

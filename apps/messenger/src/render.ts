@@ -37,8 +37,7 @@ export const renderTurn = async (opts: {
 		markSent(textKey);
 	}
 
-	// Confirmation sends the summary right after, so cards there would duplicate.
-	const ids = reply.action === undefined ? (reply.productIds ?? []).slice(0, 6) : [];
+	const ids = (reply.productIds ?? []).slice(0, 6);
 	const cardsKey = `${turnId}:cards`;
 	if (ids.length > 0 && !hasSent(cardsKey)) {
 		const sent =
