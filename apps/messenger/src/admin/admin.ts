@@ -3,7 +3,7 @@ import { Agent, getAgentByName } from "agents";
 import * as v from "valibot";
 import type { Env } from "../env";
 import { errorFields } from "../log";
-import { adminModel, createModel } from "../model";
+import { createModel, modelName } from "../model";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
 import { makeBotClient } from "../store";
 import { handleTelegramCallback } from "./callbacks";
@@ -514,7 +514,7 @@ export class Admin extends Agent<Env> {
 					)
 				`;
 			},
-			model: createModel(env, adminModel),
+			model: createModel(env),
 			setCachedPin: (queryKey, pin) => {
 				const hitJson = pin === null ? null : JSON.stringify(pin);
 				void this.sql`
@@ -590,7 +590,7 @@ export class Admin extends Agent<Env> {
 		const result = await generateText({
 			instructions: `${adminAssistantInstructions}\n\n## Available skills\n${skillsIndex()}`,
 			messages: [...this.historyByTurns(HISTORY_TURNS), userMessage],
-			model: createModel(this.env, adminModel),
+			model: createModel(this.env),
 			providerOptions: { openai: { reasoningEffort: "medium" } },
 			stopWhen: isStepCount(20),
 			tools: this.buildTools(posted, chatId),
@@ -613,7 +613,7 @@ export class Admin extends Agent<Env> {
 			JSON.stringify({
 				conversation: this.name,
 				event: "admin_turn",
-				model: adminModel,
+				model: modelName(this.env),
 				posted: posted.did,
 				steps: result.steps.length,
 				tool_calls: result.steps.flatMap((s) =>

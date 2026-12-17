@@ -13,7 +13,7 @@
 	},
 	// Non-secret settings. Local wrangler dev overrides all of them from .dev.vars.
 	// Secrets (wrangler secret put): ZERNIO_API_KEY, ZERNIO_WEBHOOK_SECRET,
-	// ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_MAP_API, ADMIN_TOKEN, ADMIN_BOT_TOKEN,
+	// OPENAI_API_KEY, GOOGLE_MAP_API, ADMIN_TOKEN, ADMIN_BOT_TOKEN,
 	// TELEGRAM_ADMIN_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID, TELEGRAM_WEBHOOK_SECRET,
 	// IGNORED_PARTICIPANT_IDS, IGNORED_PARTICIPANT_NAMES, KHAN_SMS_SECRET.
 	"vars": {
@@ -21,7 +21,7 @@
 		"BRIDGE_MODE": "drafts",
 		"BRIDGE_MODEL": "gpt-6.1-terra",
 		"CUTOVER_AT": "2026-11-25T10:00:00Z",
-		"MODEL": "claude-haiku-5-5",
+		"MODEL": "gpt-6.1-terra",
 		// The VPC binding pins host and port; this URL's host only sets the
 		// Host header, but the /v1 path suffix must match the proxy.
 		"OPENAI_BASE_URL": "http://127.0.0.1:8317/v1",
