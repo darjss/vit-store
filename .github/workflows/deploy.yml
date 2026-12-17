@@ -203,7 +203,7 @@ jobs:
         working-directory: apps/messenger
         run: |
           bunx wrangler secret list --format json |
-            jq -e 'any(.[]; .name == "ANTHROPIC_API_KEY") or error("Missing Messenger secret ANTHROPIC_API_KEY")'
+            jq -e 'any(.[]; .name == "OPENAI_API_KEY") or error("Missing Messenger secret OPENAI_API_KEY")'
           bunx wrangler deploy
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
