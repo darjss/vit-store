@@ -54,7 +54,8 @@ import { createModel, modelName, providerOptions } from "./model";
 import type { FetchedPhoto } from "./photos";
 import { stateNote, systemPrompt } from "./prompt";
 import { renderTurn } from "./render";
-import { botClient, storeClient, withTimeout } from "./store";
+import { getStoreBackend } from "./backend";
+import { withTimeout } from "./store";
 import { sendTelegramAlert } from "./telegram";
 import {
 	createTools,
@@ -1365,18 +1366,15 @@ export class Conversation extends Agent<Env> {
 			if (!this.store.hasMessages() && messages.length > 0) {
 				this.store.seedZernioHistory(toSeedModelMessages(messages));
 			}
-			const client = botClient(this.env);
-			if (this.store.checkout().phone !== undefined || client === undefined) {
+			if (this.store.checkout().phone !== undefined) {
 				log({ event: "history_prefill", outcome: "seeded_only", thread: this.name ?? "" });
 				return;
 			}
+			const backend = getStoreBackend(this.env);
 			for (const phone of incomingPhones(messages)) {
 				try {
-					const customer = await client.customer.getCustomerByPhone.query(
-						{ phone: Number(phone) },
-						{ signal: budget },
-					);
-					if (customer.address) {
+					const customer = await backend.findCustomer(phone, { signal: budget });
+					if (customer?.address) {
 						this.store.saveDelivery({ address: customer.address, phone });
 						log({ event: "history_prefill", outcome: "found", thread: this.name ?? "" });
 						return;
@@ -1412,10 +1410,9 @@ export class Conversation extends Agent<Env> {
 			if (ids.length === 0) {
 				return [];
 			}
-			const products = await storeClient(this.env).product.getProductsByIdsForAssistant.query(
-				{ ids },
-				{ signal: withTimeout() },
-			);
+			const products = await getStoreBackend(this.env).getProductsByIds(ids, {
+				signal: withTimeout(),
+			});
 			const inStock = products.filter((p) => p.stockStatus !== "out_of_stock");
 			if (inStock.length > 0) {
 				this.store.markSeen(inStock.map((p) => p.id));

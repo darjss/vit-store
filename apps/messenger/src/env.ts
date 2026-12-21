@@ -8,6 +8,10 @@ export interface Env extends Cloudflare.Env {
 	ADMIN_BOT_TOKEN?: string;
 	ADMIN_TOKEN?: string;
 	AI?: Ai;
+	AMERIK_API?: Fetcher;
+	AMERIK_API_URL?: string;
+	AMERIK_SERVICE_TOKEN?: string;
+	BACKEND_MODE?: "legacy" | "v2";
 	BRIDGE_ACCOUNT_ID?: string;
 	BRIDGE_MODE?: string;
 	BRIDGE_MODEL?: string;

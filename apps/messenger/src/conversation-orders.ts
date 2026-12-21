@@ -6,7 +6,8 @@ import type { Payment } from "./conversation-store";
 import { cardTitle, mnt } from "./copy";
 import { log } from "./log";
 import type { DispatchableOrder } from "./ops";
-import { botClient, storeClient, withTimeout } from "./store";
+import { getStoreBackend, resolveBackendMode } from "./backend";
+import { withTimeout } from "./store";
 import { sendTelegramOpsNote } from "./telegram";
 
 export type ModifyOrderInput = {
@@ -30,17 +31,13 @@ const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60_000;
 const findTargetOrder = async (
 	io: ConversationIO,
 ): Promise<{ dbOrder: DispatchableOrder; localPayment?: Payment } | undefined> => {
-	const client = botClient(io.env);
-	if (client === undefined) {
-		return undefined;
-	}
 	const localPayment = io.store.latestPayment();
 	const search = localPayment?.orderNumber ?? io.store.checkout().phone;
 	if (!search) {
 		return undefined;
 	}
-	const res = await client.order.getPaginatedOrders
-		.query(
+	const orders = await getStoreBackend(io.env)
+		.listOrders(
 			{
 				createdAfter: new Date(Date.now() - FOURTEEN_DAYS_MS),
 				includeAllStatuses: true,
@@ -51,12 +48,12 @@ const findTargetOrder = async (
 			{ signal: withTimeout() },
 		)
 		.catch(() => undefined);
-	if (res === undefined) {
+	if (orders === undefined) {
 		return undefined;
 	}
 	const match = localPayment
-		? res.orders.find((o) => o.orderNumber === localPayment.orderNumber)
-		: res.orders.find((o) => o.status === "pending" || o.status === "created");
+		? orders.find((o) => o.orderNumber === localPayment.orderNumber)
+		: orders.find((o) => o.status === "pending" || o.status === "created");
 	return match === undefined ? undefined : { dbOrder: match, localPayment };
 };
 
@@ -121,11 +118,10 @@ const handleUpdateDelivery = async (
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: `order_${dbOrder.status}` };
 	}
 	const built = buildHeaderPatch(dbOrder, input);
-	const client = botClient(io.env);
-	if (built === null || client === undefined) {
+	if (built === null) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "no_valid_fields" };
 	}
-	await client.order.patchOrderHeader.mutate(built.patch, { signal: withTimeout() });
+	await getStoreBackend(io.env).patchOrderHeader(built.patch, { signal: withTimeout() });
 	io.store.saveDelivery({
 		address: built.patch.address,
 		note: input.note?.trim(),
@@ -143,14 +139,12 @@ const handleCancelOrder = async (
 	if (!guard.ok) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: guard.reason };
 	}
-	const client = botClient(io.env);
-	if (client === undefined) {
-		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "no_admin_client" };
+	// Locked Decision #18: in v2 mode, cancel/refund requests escalate to human
+	// handoff + Telegram ping instead of auto-cancelling.
+	if (resolveBackendMode(io.env) === "v2") {
+		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "handoff_required" };
 	}
-	await client.order.updateOrderStatus.mutate(
-		{ id: dbOrder.id, status: "cancelled" },
-		{ signal: withTimeout() },
-	);
+	await getStoreBackend(io.env).cancelOrder(dbOrder.id, { signal: withTimeout() });
 	if (localPayment !== undefined) {
 		io.store.markPaymentStatus(localPayment.paymentNumber, "cancelled");
 	}
@@ -169,10 +163,9 @@ const resolveSwapItems = async (
 	if (uniqueIds.length === 0) {
 		return null;
 	}
-	const products = await storeClient(io.env).product.getProductsByIdsForAssistant.query(
-		{ ids: uniqueIds },
-		{ signal: withTimeout() },
-	);
+	const products = await getStoreBackend(io.env).getProductsByIds(uniqueIds, {
+		signal: withTimeout(),
+	});
 	const byId = new Map(products.map((p) => [p.id, p]));
 	const resolved: Array<{ name: string; price: number; productId: number; qty: number }> = [];
 	for (const item of items) {
@@ -195,33 +188,34 @@ const handleSwapItems = async (
 	if (!guard.ok) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: guard.reason };
 	}
-	const client = botClient(io.env);
-	if (client === undefined || !input.items || input.items.length === 0) {
+	if (!input.items || input.items.length === 0) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "invalid_items" };
+	}
+	if (resolveBackendMode(io.env) === "v2") {
+		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "handoff_required" };
 	}
 	const resolved = await resolveSwapItems(io, input.items);
 	if (resolved === null) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "product_unavailable" };
 	}
+	const backend = getStoreBackend(io.env);
 	const countryside = isCountrysideAddress(dbOrder.address);
-	const newOrder = await storeClient(io.env).order.addOrder.mutate(
+	const newOrder = await backend.placeOrder(
 		{
 			address: dbOrder.address,
+			fulfillment: "courier",
+			lines: resolved.map((r) => ({ productId: r.productId, quantity: r.qty })),
 			notes: input.note?.trim() || dbOrder.notes || undefined,
-			payAfterDelivery: !countryside,
-			paymentProvider: "transfer",
-			phoneNumber: dbOrder.customerPhone,
-			products: resolved.map((r) => ({ productId: r.productId, quantity: r.qty })),
+			phone: dbOrder.customerPhone,
+			source: "messenger_bot",
+			terms: countryside ? "prepay" : "cod",
 		},
 		{ signal: withTimeout() },
 	);
 	if (newOrder.paymentNumber === null) {
 		return { applied: false, orderNumber: dbOrder.orderNumber, reason: "replace_failed" };
 	}
-	await client.order.updateOrderStatus.mutate(
-		{ id: dbOrder.id, status: "cancelled" },
-		{ signal: withTimeout() },
-	);
+	await backend.cancelOrder(dbOrder.id, { signal: withTimeout() });
 	if (localPayment !== undefined) {
 		io.store.markPaymentStatus(localPayment.paymentNumber, "cancelled");
 	}

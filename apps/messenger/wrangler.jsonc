@@ -17,6 +17,9 @@
 	// TELEGRAM_ADMIN_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID, TELEGRAM_WEBHOOK_SECRET,
 	// IGNORED_PARTICIPANT_IDS, IGNORED_PARTICIPANT_NAMES, KHAN_SMS_SECRET.
 	"vars": {
+		// Safe default: flip to "v2" to route Messenger & Telegram admin through amerik-vitamin POST /rpc.
+		// Switching back to "legacy" rolls back in seconds with zero Durable Object state loss.
+		"BACKEND_MODE": "legacy",
 		"BRIDGE_ACCOUNT_ID": "6abf80aecb476a6db0a17892",
 		"BRIDGE_MODE": "drafts",
 		"BRIDGE_MODEL": "gpt-6.1-terra",

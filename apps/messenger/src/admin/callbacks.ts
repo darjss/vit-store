@@ -6,6 +6,7 @@ import {
 } from "@vit/api/lib/integrations/admin-notifications/telegram-callback-data";
 import type { Env } from "../env";
 import { SUMMARY_INLINE_BUTTONS } from "../ops";
+import { getStoreBackend, resolveBackendMode } from "../backend";
 import { createAdminBotClient } from "./admin-bot-client";
 import { buildHandoffsCommandReply, buildUnpaidCommandReply } from "./messenger-tools";
 import {
@@ -117,10 +118,14 @@ const handleZoneShipCallback = async (
 		return;
 	}
 	await api.answerCallbackQuery(query.id, { text: "TU руу илгээж байна…" });
-	const client = createAdminBotClient(storeApiUrl, botToken);
 	const label = orderNumber ? `#${orderNumber}` : `#${orderId}`;
 	try {
-		await client.order.shipOrder.mutate({ addressZoneId, orderId });
+		if (resolveBackendMode(env) === "v2") {
+			await getStoreBackend(env, "telegram-admin").shipOrderToTu({ addressZoneId, orderId });
+		} else {
+			const client = createAdminBotClient(storeApiUrl, botToken);
+			await client.order.shipOrder.mutate({ addressZoneId, orderId });
+		}
 		await appendStatusAndClearButtons(
 			api,
 			message,

@@ -1,6 +1,7 @@
 import { cardTitle, mnt, STOCK_LABEL } from "./copy";
 import type { Env } from "./env";
-import { storeClient, withTimeout } from "./store";
+import { getStoreBackend } from "./backend";
+import { withTimeout } from "./store";
 import type { ReplyResult } from "./tools";
 import { send } from "./zernio";
 
@@ -73,8 +74,8 @@ const sendProductGallery = async (opts: {
 	productId: number;
 }): Promise<boolean> => {
 	const { accountId, conversationId, env, hasSent, key, markSent, productId } = opts;
-	const product = await storeClient(env)
-		.product.getProductById.query({ id: productId }, { signal: withTimeout() })
+	const product = await getStoreBackend(env)
+		.getProductById(productId, { signal: withTimeout() })
 		.catch(() => null);
 	if (product === null || product.images.length === 0) {
 		return sendCards({ accountId, conversationId, env, ids: [productId], key });
@@ -119,10 +120,9 @@ export const sendCards = async (opts: {
 	key: string;
 }): Promise<boolean> => {
 	const { accountId, conversationId, env, ids, key } = opts;
-	const products = await storeClient(env).product.getProductsByIdsForAssistant.query(
-		{ ids: ids.slice(0, 10) },
-		{ signal: withTimeout() },
-	);
+	const products = await getStoreBackend(env).getProductsByIds(ids.slice(0, 10), {
+		signal: withTimeout(),
+	});
 	if (products.length === 0) {
 		return false;
 	}

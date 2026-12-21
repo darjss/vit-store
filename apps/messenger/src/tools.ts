@@ -14,7 +14,8 @@ import {
 import type { ModifyOrderInput, ModifyOrderResult } from "./conversation-orders";
 import type { Checkout, Payment } from "./conversation-store";
 import type { Env } from "./env";
-import { botClient, storeClient, withTimeout } from "./store";
+import { getStoreBackend } from "./backend";
+import { withTimeout } from "./store";
 
 export type SearchHit = {
 	amount?: string;
@@ -253,22 +254,19 @@ const lookupDbOrdersByPhone = async (
 	phone: string,
 	includeClosed = false,
 ): Promise<Array<DbOrderLookup>> => {
-	const client = botClient(env);
-	if (client === undefined) {
-		return [];
-	}
 	try {
-		const res = await client.order.getPaginatedOrders.query(
+		const orders = await getStoreBackend(env).listOrders(
 			{
 				createdAfter: new Date(Date.now() - FOURTEEN_DAYS_MS),
 				includeAllStatuses: true,
 				page: 1,
 				pageSize: 10,
+				phone,
 				searchTerm: phone,
 			},
 			{ signal: withTimeout() },
 		);
-		return res.orders
+		return orders
 			.filter(
 				(o) =>
 					String(o.customerPhone) === phone &&
@@ -279,7 +277,7 @@ const lookupDbOrdersByPhone = async (
 				items: o.products.map((p) => ({ name: p.name, price: p.price, qty: p.quantity })),
 				orderNumber: o.orderNumber,
 				orderStatus: o.status,
-				paymentNumber: o.paymentNumber,
+				paymentNumber: o.paymentNumber ?? null,
 				paymentProvider: o.paymentProvider,
 				paymentStatus: o.paymentStatus,
 				phone,
@@ -305,10 +303,9 @@ const quoteCatalogProducts = async (
 		return undefined;
 	}
 	try {
-		const products = await storeClient(env).product.getProductsByIdsForAssistant.query(
-			{ ids: uniqueIds },
-			{ signal: withTimeout() },
-		);
+		const products = await getStoreBackend(env).getProductsByIds(uniqueIds, {
+			signal: withTimeout(),
+		});
 		const byId = new Map(products.map((p) => [p.id, p]));
 		if (uniqueIds.some((id) => !byId.has(id))) {
 			return undefined;
@@ -527,7 +524,7 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 			let paymentStatus = payment.status;
 			let orderStatus: string | undefined;
 			try {
-				const res = await storeClient(env).payment.getPaymentStatus.query(
+				const res = await getStoreBackend(env).getPaymentStatus(
 					{
 						checkoutToken: payment.checkoutToken,
 						paymentNumber: payment.paymentNumber,
@@ -601,10 +598,9 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 		description:
 			"Барааны бүрэн мэдээлэл: өдөрт уух тун, хэдэн хоног хүрэх, бүтэн тайлбар, найрлага, ангилал (id-аар, хамгийн ихдээ 5).",
 		execute: async ({ ids }) => {
-			const products = await storeClient(env).product.getProductsByIdsForAdvice.query(
-				{ ids },
-				{ signal: withTimeout() },
-			);
+			const products = await getStoreBackend(env).getProductDetailsByIds(ids, {
+				signal: withTimeout(),
+			});
 			deps.markSeen(products.map((p) => p.id));
 			return products.map((p) => ({
 				...toHit(p),
@@ -635,16 +631,13 @@ export const createTools = (env: Env, deps: ToolDeps, adProducts: Array<AdProduc
 		description:
 			"Дэлгүүрийн каталогиос бараа хайх (1-3 англи үг, олон бараанд 4 хүртэл зэрэг дуудаж болно).",
 		execute: async ({ query }) => {
-			const store = storeClient(env);
-			const hits = await store.product.searchProductsForAssistant.query(
-				{ limit: 8, query },
-				{ signal: withTimeout() },
-			);
+			const backend = getStoreBackend(env);
+			const hits = await backend.searchProducts(query, 8, { signal: withTimeout() });
 			if (hits.length === 0) {
 				return [];
 			}
-			const details = await store.product.getProductsByIdsForAdvice.query(
-				{ ids: hits.map((h) => h.id) },
+			const details = await backend.getProductDetailsByIds(
+				hits.map((h) => h.id),
 				{ signal: withTimeout() },
 			);
 			const byId = new Map(details.map((d) => [d.id, d]));

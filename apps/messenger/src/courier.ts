@@ -7,6 +7,7 @@ import { type CourierOrderView, type CourierTab, renderCourierPage } from "./cou
 import type { Env } from "./env";
 import { errorFields, log, logError } from "./log";
 import { fetchRecentOrders, fetchTodayOrders, ubClock } from "./ops";
+import { getStoreBackend, resolveBackendMode } from "./backend";
 import { botClient, withTimeout } from "./store";
 
 const COOKIE_NAME = "vit_courier";
@@ -164,13 +165,9 @@ const handleDeliveredAction = async (
 	input: { force?: boolean; orderId?: number; orderNumber: string; phone?: string },
 ): Promise<{ message: string; ok: boolean }> => {
 	const ingress = await getAgentByName(env.Ingress, "default");
-	const client = botClient(env);
 	if (!input.force) {
-		if (input.orderId !== undefined && client !== undefined) {
-			await client.order.updateOrderStatus.mutate(
-				{ id: input.orderId, status: "delivered" },
-				{ signal: withTimeout() },
-			);
+		if (input.orderId !== undefined) {
+			await getStoreBackend(env).markOrderDelivered(input.orderId, { signal: withTimeout() });
 		}
 		await ingress.setCourierMark(input.orderNumber, "delivered");
 	}
@@ -223,6 +220,14 @@ const handleMarkPaidAction = async (
 	env: Env,
 	input: { orderNumber: string; paymentNumber: string; phone?: string },
 ): Promise<{ message: string; ok: boolean }> => {
+	// Locked Decision #18: in v2 mode, payment confirmation goes through
+	// amerik-vitamin Admin v5 / POST /khan-sms, never directly from Messenger.
+	if (resolveBackendMode(env) === "v2") {
+		return {
+			message: "v2 горимд төлбөрийг зөвхөн Admin v5 / Khan SMS-ээр баталгаажуулна",
+			ok: false,
+		};
+	}
 	const client = botClient(env);
 	if (client === undefined) {
 		return { message: "Admin client тохируулаагүй", ok: false };

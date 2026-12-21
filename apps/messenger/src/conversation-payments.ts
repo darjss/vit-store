@@ -16,7 +16,8 @@ import {
 } from "./copy";
 import { errorFields, log, logError } from "./log";
 import type { FetchedPhoto } from "./photos";
-import { botClient, storeClient, withTimeout } from "./store";
+import { getStoreBackend, resolveBackendMode } from "./backend";
+import { botClient, withTimeout } from "./store";
 import {
 	paymentActionButtons,
 	sendTelegramAlert,
@@ -68,11 +69,10 @@ const fetchLiveStatus = async (
 	row: Payment,
 ): Promise<{ orderStatus?: string; status: string }> => {
 	try {
-		const res = await storeClient(io.env).payment.getPaymentStatus.query(
+		return await getStoreBackend(io.env).getPaymentStatus(
 			{ checkoutToken: row.checkoutToken, paymentNumber: row.paymentNumber },
 			{ signal: withTimeout() },
 		);
-		return { orderStatus: res.orderStatus, status: res.status };
 	} catch {
 		return { status: "error" };
 	}
@@ -394,6 +394,10 @@ const tryConfirmTransferPayment = async (
 	io: ConversationIO,
 	paymentNumber: string,
 ): Promise<boolean> => {
+	// Locked Decision #18: in v2 mode the bot never marks an order paid directly.
+	if (resolveBackendMode(io.env) === "v2") {
+		return false;
+	}
 	const client = botClient(io.env);
 	if (client === undefined) {
 		return false;
@@ -488,9 +492,10 @@ const persistClaimOutcome = async (
 		io.store.markOutbox(`pay_${row.paymentNumber}:paid`);
 		return;
 	}
-	const store = storeClient(io.env);
 	const ref = { checkoutToken: row.checkoutToken, paymentNumber: row.paymentNumber };
-	await store.payment.claimTransferPaid.mutate(ref, { signal: withTimeout() }).catch(() => {});
+	await getStoreBackend(io.env)
+		.claimTransferPaid(ref, { signal: withTimeout() })
+		.catch(() => {});
 	io.store.markPaymentClaimed(row.paymentNumber, receipt);
 };
 

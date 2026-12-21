@@ -5,6 +5,7 @@ import * as v from "valibot";
 import { bindTelegramButtonCallbacks } from "@vit/api/lib/integrations/admin-notifications/telegram-callback-data";
 import type { Env } from "../env";
 import { stageInboundBytes } from "./inbound";
+import { getStoreBackend, resolveBackendMode } from "../backend";
 import { createAdminBotClient } from "./admin-bot-client";
 import { withTelegramTyping } from "./telegram-typing";
 
@@ -207,8 +208,12 @@ export const postTelegramProductPhotoTool = (env: Env, chatId: number, posted: {
 			if (api === undefined || botToken === undefined) {
 				return { error: "TELEGRAM_ADMIN_BOT_TOKEN or ADMIN_BOT_TOKEN missing", ok: false };
 			}
-			const client = createAdminBotClient(env.STORE_API_URL, botToken);
-			const product = await client.product.getProductById.query({ id: productId });
+			const product =
+				resolveBackendMode(env) === "v2"
+					? await getStoreBackend(env, "telegram-admin").getProductById(productId)
+					: await createAdminBotClient(env.STORE_API_URL, botToken).product.getProductById.query({
+							id: productId,
+						});
 			if (product === null || product === undefined) {
 				throw new Error(`Product ${productId} not found`);
 			}
