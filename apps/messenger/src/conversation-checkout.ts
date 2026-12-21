@@ -37,7 +37,8 @@ import {
 	type MissingDeliveryField,
 } from "./copy";
 import { errorFields, log, logError } from "./log";
-import { storeClient, withTimeout } from "./store";
+import { getStoreBackend, resolveBackendMode } from "./backend";
+import { withTimeout } from "./store";
 import { sendTelegramOpsNote } from "./telegram";
 import type { CartItemInput } from "./tools";
 
@@ -55,10 +56,9 @@ export const cartReplace = async (
 		}
 	}
 	const uniqueIds = [...new Set(items.map((i) => i.productId))];
-	const products = await storeClient(io.env).product.getProductsByIdsForAssistant.query(
-		{ ids: uniqueIds },
-		{ signal: withTimeout() },
-	);
+	const products = await getStoreBackend(io.env).getProductsByIds(uniqueIds, {
+		signal: withTimeout(),
+	});
 	const byId = new Map(products.map((p) => [p.id, p]));
 	const merged = new Map<number, CartLine>();
 	for (const item of items) {
@@ -279,17 +279,25 @@ const createOrder = async (
 			io.store.clearLastOutbound();
 			return;
 		}
-		const res = await storeClient(io.env)
-			.order.addOrder.mutate(
+		const backend = getStoreBackend(io.env);
+		const storeCfg =
+			resolveBackendMode(io.env) === "v2"
+				? await backend.getStoreConfig({ signal: withTimeout() })
+				: undefined;
+		const orderDeliveryFee = storeCfg?.deliveryFee ?? deliveryFee;
+		const res = await backend
+			.placeOrder(
 				{
 					address: checkout.address,
 					addressZoneId: gate.greenZoneId,
-					expectedTotal: lines.reduce((sum, line) => sum + line.qty * line.price, deliveryFee),
+					deliveryFee: orderDeliveryFee,
+					expectedTotal: lines.reduce((sum, line) => sum + line.qty * line.price, orderDeliveryFee),
+					fulfillment: "courier",
+					lines: lines.map((l) => ({ productId: l.productId, quantity: l.qty })),
 					notes: checkout.note,
-					payAfterDelivery: !checkout.countryside,
-					paymentProvider: "transfer",
-					phoneNumber: checkout.phone,
-					products: lines.map((l) => ({ productId: l.productId, quantity: l.qty })),
+					phone: checkout.phone,
+					source: "messenger_bot",
+					terms: checkout.countryside ? "prepay" : "cod",
 				},
 				{ signal: withTimeout() },
 			)
@@ -410,10 +418,9 @@ const orderProductTap = async (
 	let selected: { name: string; price: number } | undefined;
 	if (row.status !== "applied") {
 		try {
-			const products = await storeClient(io.env).product.getProductsByIdsForAssistant.query(
-				{ ids: [productId] },
-				{ signal: withTimeout() },
-			);
+			const products = await getStoreBackend(io.env).getProductsByIds([productId], {
+				signal: withTimeout(),
+			});
 			const found = products.find((p) => p.id === productId);
 			if (found === undefined || found.stockStatus === "out_of_stock") {
 				throw new Error(found === undefined ? "product_not_found" : "product_out_of_stock");

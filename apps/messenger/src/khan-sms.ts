@@ -2,6 +2,7 @@ import { getAgentByName } from "agents";
 import * as v from "valibot";
 import type { Env } from "./env";
 import { errorFields, log, logError } from "./log";
+import { resolveBackendMode } from "./backend";
 import { botClient, withTimeout } from "./store";
 
 // The admin's iPhone forwards every Khan credit SMS here through a Shortcuts
@@ -66,6 +67,11 @@ export const khanSmsWebhook = async (
 	const parsed = v.safeParse(bodySchema, await request.json().catch(() => null));
 	if (!parsed.success) {
 		return new Response("bad request", { status: 400 });
+	}
+	// In v2 mode, Khan 7435 SMS credits are ingested directly by amerik-vitamin POST /khan-sms.
+	if (resolveBackendMode(env) === "v2") {
+		log({ event: "khan_sms", status: "delegated_to_v2" });
+		return Response.json({ status: "delegated_to_v2" });
 	}
 	const client = botClient(env);
 	if (client === undefined) {

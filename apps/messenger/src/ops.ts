@@ -1,6 +1,7 @@
 import { mnt } from "./copy";
 import type { Env } from "./env";
-import { botClient, withTimeout } from "./store";
+import { getStoreBackend } from "./backend";
+import { withTimeout } from "./store";
 
 const UB_OFFSET_MS = 8 * 60 * 60_000;
 const DIGEST_SLOTS: Array<{ hour: number; minute: number; slot: string }> = [
@@ -93,12 +94,8 @@ const REASON_LABELS = new Map<string, string>([
 
 export const humanReasonLabel = (reason: string): string => REASON_LABELS.get(reason) ?? reason;
 
-export const fetchRecentOrders = async (env: Env, days = 3): Promise<Array<DispatchableOrder>> => {
-	const client = botClient(env);
-	if (client === undefined) {
-		return [];
-	}
-	const res = await client.order.getPaginatedOrders.query(
+export const fetchRecentOrders = async (env: Env, days = 3): Promise<Array<DispatchableOrder>> =>
+	getStoreBackend(env).listOrders(
 		{
 			createdAfter: new Date(Date.now() - days * 24 * 60 * 60_000),
 			includeAllStatuses: true,
@@ -107,20 +104,12 @@ export const fetchRecentOrders = async (env: Env, days = 3): Promise<Array<Dispa
 		},
 		{ signal: withTimeout() },
 	);
-	return res.orders;
-};
 
-export const fetchTodayOrders = async (env: Env): Promise<Array<DispatchableOrder>> => {
-	const client = botClient(env);
-	if (client === undefined) {
-		return [];
-	}
-	const res = await client.order.getPaginatedOrders.query(
+export const fetchTodayOrders = async (env: Env): Promise<Array<DispatchableOrder>> =>
+	getStoreBackend(env).listOrders(
 		{ date: "today", page: 1, pageSize: 100 },
 		{ signal: withTimeout() },
 	);
-	return res.orders;
-};
 
 export const formatDailySummary = (input: {
 	handoffs: Array<ActiveHandoffRow>;

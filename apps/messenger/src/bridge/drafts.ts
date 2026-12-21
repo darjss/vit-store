@@ -5,7 +5,8 @@ import { mnt } from "../copy";
 import type { Env } from "../env";
 import { log } from "../log";
 import { ubClock } from "../ops";
-import { storeClient, withTimeout } from "../store";
+import { getStoreBackend } from "../backend";
+import { withTimeout } from "../store";
 import type { CapturedDraft } from "./shadow";
 
 // Hand-answered orders still frequently use Mom's legacy 5,000₮ delivery fee
@@ -68,15 +69,15 @@ export const createDraftOrder = async (
 	const countryside = isCountrysideAddress(draft.address);
 	const catalogTotal = draftCatalogTotal(draft);
 	const notes = draftOrderNotes(draft, catalogTotal);
-	const { orderNumber } = await storeClient(env).order.addOrder.mutate(
+	const { orderNumber } = await getStoreBackend(env).placeOrder(
 		{
 			address: draft.address,
+			fulfillment: "courier",
+			lines: draft.items.map((i) => ({ productId: i.productId, quantity: i.qty })),
 			notes,
-			payAfterDelivery: !countryside,
-			paymentProvider: "transfer",
-			phoneNumber: draft.phone,
-			products: draft.items.map((i) => ({ productId: i.productId, quantity: i.qty })),
-			source: "admin",
+			phone: draft.phone,
+			source: "messenger_human",
+			terms: countryside ? "prepay" : "cod",
 		},
 		{ signal: withTimeout() },
 	);
