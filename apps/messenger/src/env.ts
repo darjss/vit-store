@@ -27,6 +27,10 @@ export interface Env extends Cloudflare.Env {
 	LLM?: Fetcher;
 	LOADER?: WorkerLoader;
 	MESSENGER_INBOUND_BUCKET?: R2Bucket;
+	META_PAGE_ACCOUNT_ID?: string;
+	META_PAGE_DATASET_ID?: string;
+	META_PAGE_ID?: string;
+	META_PURCHASES_SINCE?: string;
 	MODEL?: string;
 	OPENAI_API_KEY: string;
 	OPENAI_BASE_URL?: string;
@@ -44,6 +48,8 @@ export interface Env extends Cloudflare.Env {
 	ZERNIO_ACCOUNT_IDS?: string;
 	ZERNIO_API_KEY: string;
 	ZERNIO_BASE_URL?: string;
+	ZERNIO_CONVERSIONS_API_KEY?: string;
+	ZERNIO_PROFILE_ID?: string;
 	ZERNIO_WEBHOOK_SECRET: string;
 }
 
