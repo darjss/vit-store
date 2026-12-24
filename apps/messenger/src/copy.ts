@@ -1,5 +1,5 @@
 // Owner-approved customer-facing text. The model never produces these.
-import { bankTransfer, deliveryFee } from "@vit/shared/constants";
+import { bankTransfer, messengerDeliveryFee as deliveryFee } from "@vit/shared/constants";
 
 export const DELIVERY_UB = "Өнөөдөр эсвэл маргааш 12-с хойш хүргэнэ";
 export const DISPATCH_COUNTRYSIDE = "Төлбөр орсны дараа унаанд тавьж явуулна";

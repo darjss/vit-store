@@ -1,7 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import { orderQueries, paymentQueries } from "@vit/api/queries";
 import { newOrderSchema } from "@vit/shared";
-import { bankTransfer, deliveryFee } from "@vit/shared/constants";
+import { bankTransfer, deliveryFee, messengerDeliveryFee } from "@vit/shared/constants";
 import * as v from "valibot";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import {
@@ -60,6 +60,7 @@ function normalizeCartProducts(products: Array<{ productId: number; quantity: nu
 async function prepareOrderCheckout(
 	ctx: Context,
 	normalizedProducts: Array<CartLine>,
+	isMessengerOrder: boolean,
 	expectedTotal?: number,
 ) {
 	if (normalizedProducts.length === 0) {
@@ -99,7 +100,7 @@ async function prepareOrderCheckout(
 	const productsTotal = normalizedProducts.reduce((acc, item) => {
 		return acc + (productById.get(item.productId)?.price ?? 0) * item.quantity;
 	}, 0);
-	const total = productsTotal + deliveryFee;
+	const total = productsTotal + (isMessengerOrder ? messengerDeliveryFee : deliveryFee);
 	if (expectedTotal !== undefined && expectedTotal !== total) {
 		throw new TRPCError({ code: "CONFLICT", message: "checkout_total_changed" });
 	}
@@ -447,16 +448,17 @@ export const order = router({
 		const startTime = performance.now();
 		try {
 			const normalizedProducts = normalizeCartProducts(input.products);
+			const botAuthed = await isAuthenticatedBot(ctx);
 			const { productById, total } = await prepareOrderCheckout(
 				ctx,
 				normalizedProducts,
+				botAuthed,
 				input.expectedTotal,
 			);
 			const orderNumber = generateOrderNumber();
 			const paymentNumberGenerated = generatePaymentNumber();
 			const customerPhone = Number(input.phoneNumber);
 			const submittedFingerprint = cartFingerprint(normalizedProducts);
-			const botAuthed = await isAuthenticatedBot(ctx);
 			// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
 			const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
 			const payAfterDelivery = botAuthed && input.payAfterDelivery === true;

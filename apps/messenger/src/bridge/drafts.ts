@@ -1,5 +1,5 @@
 import { getAgentByName } from "agents";
-import { deliveryFee, PAYMENT_AMOUNT_TOLERANCE } from "@vit/shared/constants";
+import { deliveryFee, messengerDeliveryFee, PAYMENT_AMOUNT_TOLERANCE } from "@vit/shared/constants";
 import { isCountrysideAddress } from "../cart";
 import { mnt } from "../copy";
 import type { Env } from "../env";
@@ -9,15 +9,15 @@ import { getStoreBackend } from "../backend";
 import { withTimeout } from "../store";
 import type { CapturedDraft } from "./shadow";
 
-// Chats from before the fee became 5,000₮ can still quote 7,000₮.
-const ACCEPTED_DELIVERY_FEES = [deliveryFee, 7000] as const;
+// Chats sometimes quote the website's fee.
+const ACCEPTED_DELIVERY_FEES = [messengerDeliveryFee, deliveryFee] as const;
 
 export const draftSubtotal = (draft: Pick<CapturedDraft, "items">) =>
 	draft.items.reduce((sum, i) => sum + i.price * i.qty, 0);
 
 // What addOrder will charge: catalog prices plus the flat delivery fee.
 export const draftCatalogTotal = (draft: Pick<CapturedDraft, "items">) =>
-	draftSubtotal(draft) + deliveryFee;
+	draftSubtotal(draft) + messengerDeliveryFee;
 
 export const draftMatchesQuote = (draft: Pick<CapturedDraft, "items" | "quotedTotal">) =>
 	draft.quotedTotal !== null &&
