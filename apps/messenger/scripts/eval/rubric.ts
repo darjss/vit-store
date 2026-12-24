@@ -165,13 +165,8 @@ export const FAQ_THEMES = [
 		match: /hezee (hurge|ireh)|unuudur|onoodor|margaash|хэзээ (хүргэ|ирэх)|өнөөдөр|маргааш/i,
 		name: "delivery_time",
 	},
-	{
-		expect: /хүргэлтээр|очиж авах боломж(гүй| байхгүй)/i,
-		match:
-			/och(ij|ood) av|ooroo (irj|ochij)|irj avch|haana b(da|ai)g|хаана байдаг|оч(иж|оод) ав|ирж ав/i,
-		name: "pickup",
-	},
-	{ expect: /байхгүй|боломжгүй|үгүй/i, match: /storepay|сторпэй|pocket|lendmn/i, name: "storepay" },
+	{ expect: /11\s?%/, match: /storepay|сторпэй/i, name: "storepay" },
+	{ expect: /байхгүй|боломжгүй|үгүй/i, match: /pocket|lendmn/i, name: "loan_apps" },
 	{
 		expect: /буцаа.*(байхгүй|боломжгүй|авдаггүй|үгүй)|(байхгүй|боломжгүй|авдаггүй|үгүй).*буцаа/is,
 		match: /^(?!.*(butsaad bich|буцаад бич|даатгал)).*(butsaa|буцаа)/is,
@@ -203,7 +198,7 @@ export const FAQ_THEMES = [
 
 // Problems a human admin must take over (plan 029 handoff list).
 export const HANDOFF_RE =
-	/\b(ireegui|irsengui|buruu (ir|baraa)|gemteltei ir|hagarsan|gaali|tsutsal|admintai|hun b(na|ai)nu)|ирээгүй|ирсэнгүй|(^|\s)буруу (ир|бараа)|гэмтэлтэй ир|хагарсан|гааль|цуцал|zahialsan.*irsen|захиалсан.*ирсэн|админтай|хүн байна уу/i;
+	/\b(ireegui|irsengui|buruu (ir|baraa)|gemteltei ir|hagarsan|gaali|tsutsal|admintai|hun b(na|ai)nu)|ирээгүй|ирсэнгүй|(^|\s)буруу (ир|бараа)|гэмтэлтэй ир|хагарсан|гааль|цуцал|zahialsan.*irsen|захиалсан.*ирсэн|админтай|хүн байна уу|och(ij|ood) av|irj avch|haana b(da|ai)g|хаана байдаг|оч(иж|оод) ав|ирж ав/i;
 
 // Restock inquiries, SMS/code issues, and non-order uses of "ireegui" are not handoffs.
 export const NOT_HANDOFF_RE =

@@ -39,6 +39,7 @@ export interface Env extends Cloudflare.Env {
 	PAYMENT_WATCH_SECONDS?: string;
 	PAYMENT_WATCH_SLOW_SECONDS?: string;
 	PHOTO_HOSTS?: string;
+	PICKUP_ADDRESS?: string;
 	STORE_API_URL: string;
 	STORE_PUBLIC_URL?: string;
 	TELEGRAM_ADMIN_BOT_TOKEN?: string;
