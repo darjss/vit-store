@@ -15,7 +15,8 @@
 	// Secrets (wrangler secret put): ZERNIO_API_KEY, ZERNIO_WEBHOOK_SECRET,
 	// OPENAI_API_KEY, GOOGLE_MAP_API, ADMIN_TOKEN, ADMIN_BOT_TOKEN,
 	// TELEGRAM_ADMIN_BOT_TOKEN, TELEGRAM_ADMIN_CHAT_ID, TELEGRAM_WEBHOOK_SECRET,
-	// IGNORED_PARTICIPANT_IDS, IGNORED_PARTICIPANT_NAMES, KHAN_SMS_SECRET.
+	// IGNORED_PARTICIPANT_IDS, IGNORED_PARTICIPANT_NAMES, KHAN_SMS_SECRET,
+	// ZERNIO_CONVERSIONS_API_KEY.
 	"vars": {
 		// Safe default: flip to "v2" to route Messenger & Telegram admin through amerik-vitamin POST /rpc.
 		// Switching back to "legacy" rolls back in seconds with zero Durable Object state loss.
@@ -24,6 +25,13 @@
 		"BRIDGE_MODE": "drafts",
 		"BRIDGE_MODEL": "gpt-6.1-terra",
 		"CUTOVER_AT": "2026-11-25T10:00:00Z",
+		// Purchase reporting to Meta. Off while META_PURCHASES_SINCE is empty; set it
+		// to an ISO time and only chat orders placed after it are reported.
+		// META_PAGE_DATASET_ID comes from Zernio's POST /v1/facebook/dataset.
+		"META_PAGE_ACCOUNT_ID": "6abf80aecb476a6db0a17892",
+		"META_PAGE_DATASET_ID": "",
+		"META_PAGE_ID": "1475642719330802",
+		"META_PURCHASES_SINCE": "",
 		"MODEL": "gpt-6.1-terra",
 		// The VPC binding pins host and port; this URL's host only sets the
 		// Host header, but the /v1 path suffix must match the proxy.
@@ -32,6 +40,7 @@
 		"STORE_PUBLIC_URL": "https://amerikvitamin.mn",
 		"ZERNIO_ACCOUNT_IDS": "6abd496a8fa7e621847d9954,6abf80aecb476a6db0a17892",
 		"ZERNIO_BASE_URL": "https://zernio.com/api",
+		"ZERNIO_PROFILE_ID": "6abd490961cecfcbaa9ced50",
 	},
 	"triggers": {
 		"crons": ["*/5 * * * *"],
