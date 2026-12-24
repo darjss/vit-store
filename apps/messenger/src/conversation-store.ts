@@ -451,6 +451,21 @@ export class ConversationStore {
 		void this.agent.sql`UPDATE inbox SET status = 'failed' WHERE event_id = ${eventId}`;
 	}
 
+	// Messages dropped while the admin had the chat, oldest first.
+	droppedInboxRows(since: number): Array<InboxRow> {
+		return this.agent.sql<InboxRow>`
+			SELECT event_id, seq, payload, status, at, claimed_at, attempts, turn_id FROM inbox
+			WHERE status = 'done' AND turn_id IS NULL AND at > ${since} ORDER BY seq ASC`;
+	}
+
+	requeueInbox(rows: Array<InboxRow>): void {
+		for (const row of rows) {
+			void this.agent.sql`
+				UPDATE inbox SET status = 'pending', claimed_at = NULL, attempts = 0
+				WHERE event_id = ${row.event_id} AND status = 'done'`;
+		}
+	}
+
 	allInboxRows(): Array<InboxRow> {
 		return this.agent.sql<InboxRow>`
 			SELECT event_id, seq, status, at, claimed_at, attempts, turn_id, payload FROM inbox

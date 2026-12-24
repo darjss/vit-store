@@ -42,7 +42,7 @@ export const inboundRawSchema = v.looseObject({
 const AUTO_GREET_RE = /Bid tanii asuultand udahgui|Tanid yuugaar tuslah/i;
 const SEED_ZERNIO_LIMIT = 20;
 
-const isStickerAttachment = (a: { type: string; url?: null | string }): boolean => {
+export const isStickerAttachment = (a: { type: string; url?: null | string }): boolean => {
 	if (a.type === "sticker") {
 		return true;
 	}

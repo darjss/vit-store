@@ -4,6 +4,9 @@ export const HUMAN_IDLE_RESET_MS = 12 * 60 * 60_000;
 export const HANDOFF_FOLLOWUP_THROTTLE_MS = 15 * 60_000;
 export const URGENT_FOLLOWUP_DEBOUNCE_MS = 2 * 60_000;
 export const HUMAN_URGENT_SILENCE_MS = 30 * 60_000;
+// How long a customer waits on the admin before the bot takes the chat back,
+// when all the admin sent was photos.
+export const PHOTO_ONLY_WAIT_MS = 5 * 60_000;
 
 export const PAYMENT_URGENT_RE =
 	/(?:данс|мөнгө|шилжүүл|төлбөр|төлсөн|тооцоо|баримт|dans|mungu|mongo|mongoo|shiljuul|tulbur|tolbor|tootsoo|barimt)/iu;
@@ -18,7 +21,7 @@ export const isBankAsk = (text: string) => BANK_ASK_RE.test(text) && !PAID_CLAIM
 
 export const botActiveControlSchema = v.object({
 	resumedAt: v.optional(v.number()),
-	resumedBy: v.optional(v.picklist(["admin", "idle_reset"])),
+	resumedBy: v.optional(v.picklist(["admin", "idle_reset", "photo_only"])),
 	state: v.literal("bot_active"),
 });
 
@@ -55,7 +58,8 @@ export type ControlEvent =
 	| { kind: "admin_return_to_bot" }
 	| { kind: "bot_escalated"; reason: string; summary: string }
 	| { allowIdleReset?: boolean; hasPhoto: boolean; kind: "customer_message"; text: string }
-	| { at: number; kind: "human_replied" };
+	| { at: number; kind: "human_replied" }
+	| { kind: "photo_only_timeout" };
 
 export type ControlEffect =
 	| { kind: "answer_bank_ask" }
@@ -92,11 +96,11 @@ const assertNever = (value: never): never => {
 const isUrgentCustomerMessage = (hasPhoto: boolean, text: string): boolean =>
 	hasPhoto || PAYMENT_URGENT_RE.test(text);
 
-const adminReturnTransition = (now: number): ControlTransition => ({
+const returnToBot = (now: number, resumedBy: "admin" | "photo_only"): ControlTransition => ({
 	effects: [{ kind: "clear_handoff_in_ingress" }],
 	next: {
 		resumedAt: now,
-		resumedBy: "admin",
+		resumedBy,
 		state: "bot_active",
 	},
 });
@@ -137,13 +141,15 @@ const transitionBotActive = (
 ): ControlTransition => {
 	switch (event.kind) {
 		case "admin_return_to_bot":
-			return adminReturnTransition(now);
+			return returnToBot(now, "admin");
 		case "bot_escalated":
 			return escalateTransition(event.reason, event.summary, now);
 		case "customer_message":
 			return { effects: [{ kind: "run_bot_turn" }], next: current };
 		case "human_replied":
 			return enterHumanActive("manual", event.at);
+		case "photo_only_timeout":
+			return { effects: [], next: current };
 		default:
 			return assertNever(event);
 	}
@@ -192,7 +198,7 @@ const transitionHumanRequired = (
 ): ControlTransition => {
 	switch (event.kind) {
 		case "admin_return_to_bot":
-			return adminReturnTransition(now);
+			return returnToBot(now, "admin");
 		case "bot_escalated":
 			return escalateTransition(
 				event.reason,
@@ -205,6 +211,8 @@ const transitionHumanRequired = (
 			return transitionHumanRequiredMessage(current, event.hasPhoto, event.text, now);
 		case "human_replied":
 			return enterHumanActive("handoff", event.at);
+		case "photo_only_timeout":
+			return { effects: [], next: current };
 		default:
 			return assertNever(event);
 	}
@@ -280,7 +288,7 @@ const transitionHumanActive = (
 ): ControlTransition => {
 	switch (event.kind) {
 		case "admin_return_to_bot":
-			return adminReturnTransition(now);
+			return returnToBot(now, "admin");
 		case "bot_escalated":
 			return escalateTransition(event.reason, event.summary, now);
 		case "customer_message":
@@ -299,6 +307,11 @@ const transitionHumanActive = (
 					lastHumanAt: Math.max(current.lastHumanAt, event.at),
 				},
 			};
+		// A chat the bot handed over stays with the admin.
+		case "photo_only_timeout":
+			return current.origin === "manual"
+				? returnToBot(now, "photo_only")
+				: { effects: [], next: current };
 		default:
 			return assertNever(event);
 	}
