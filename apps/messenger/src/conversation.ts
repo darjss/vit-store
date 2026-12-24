@@ -685,6 +685,8 @@ export class Conversation extends Agent<Env> {
 				}
 			} else if (effect.kind === "answer_bank_ask") {
 				const sent = await this.answerBankAsk(row, item, recentMessages);
+				// Marks the row as answered, so a later return to the bot skips it.
+				this.store.tagInboxTurn([row], `bank_ask:${row.event_id}`);
 				if (!sent) {
 					alertFailed = true;
 				}
