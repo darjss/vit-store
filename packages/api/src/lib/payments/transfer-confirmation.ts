@@ -66,7 +66,7 @@ export async function trackAdminConfirmedPayment(paymentNumber: string) {
 
 // Payment never waits for stock, so a wrong count shows up here instead of as
 // a refused payment. The confirm has already committed; a failed alert must not undo it.
-const reportOversold = async (order: { id: number; orderNumber: string }) => {
+export const reportOversold = async (order: { id: number; orderNumber: string }) => {
 	try {
 		const lines = await paymentQueries.store.getNewlyOversoldLines(order.id);
 		if (lines.length === 0) {

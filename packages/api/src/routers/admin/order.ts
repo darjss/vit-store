@@ -24,7 +24,7 @@ import { purgeCatalogCache } from "~/lib/cache/workers-cache";
 import { PRODUCT_PER_PAGE, paymentStatus } from "~/lib/constants";
 import { createDelivery, getDeliveryAddressZones } from "~/lib/integrations/delivery";
 import { trackOrderCreatedServerSide } from "~/lib/integrations/posthog";
-import { trackAdminConfirmedPayment } from "~/lib/payments/transfer-confirmation";
+import { reportOversold, trackAdminConfirmedPayment } from "~/lib/payments/transfer-confirmation";
 import { scheduleRestockDispatches } from "~/lib/restock";
 import { applyStockTransition, type StockTransition } from "~/lib/stock/transition";
 import { adminProcedure, type baseProcedure, botProcedure, router } from "~/lib/trpc";
@@ -888,6 +888,7 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 						total: orderTotal,
 					});
 					return {
+						orderNumber: existingOrder.orderNumber,
 						paidPaymentNumber:
 							plan.transitionedToSuccess && plan.willHoldStock
 								? prevPayment?.paymentNumber
@@ -895,9 +896,10 @@ export function buildOrderRouter<P extends typeof baseProcedure>(proc: P) {
 						stockTransitions,
 					};
 				});
-				const { paidPaymentNumber, stockTransitions: restockCandidates } = updated;
+				const { orderNumber, paidPaymentNumber, stockTransitions: restockCandidates } = updated;
 				if (paidPaymentNumber) {
 					await trackAdminConfirmedPayment(paidPaymentNumber);
+					await reportOversold({ id: input.id, orderNumber });
 				}
 				const changedProductIds = [...new Set(restockCandidates.map((item) => item.productId))];
 				await purgeCatalogCache(ctx, changedProductIds);
