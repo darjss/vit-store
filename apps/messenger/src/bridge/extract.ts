@@ -33,7 +33,14 @@ export type KnownCustomerProfile = {
 	priorSnippets?: Array<string>;
 };
 
-const extractedOrderSchema = v.strictObject({
+const readItemSchema = v.strictObject({
+	label: v.string(),
+	qty: v.number(),
+	searchText: v.string(),
+	unitPrice: v.nullable(v.number()),
+});
+
+const readOrderSchema = v.strictObject({
 	address: v.nullable(v.string()),
 	adminConfirmedPayment: v.boolean(),
 	adminConfirmedPaymentMsg: v.nullable(v.number()),
@@ -41,15 +48,7 @@ const extractedOrderSchema = v.strictObject({
 	cancelledAtMsg: v.nullable(v.number()),
 	confirmedAtMsg: v.number(),
 	deliveryFee: v.nullable(v.number()),
-	items: v.array(
-		v.strictObject({
-			guessed: v.boolean(),
-			label: v.string(),
-			productId: v.nullable(v.number()),
-			qty: v.number(),
-			unitPrice: v.nullable(v.number()),
-		}),
-	),
+	items: v.array(readItemSchema),
 	paidAmount: v.nullable(v.number()),
 	paymentSent: v.boolean(),
 	paymentSentMsg: v.nullable(v.number()),
@@ -59,9 +58,24 @@ const extractedOrderSchema = v.strictObject({
 	quotedTotal: v.nullable(v.number()),
 });
 
-const extractionSchema = v.strictObject({ orders: v.array(extractedOrderSchema) });
+const readingSchema = v.strictObject({ orders: v.array(readOrderSchema) });
 
-export type ExtractedOrder = v.InferOutput<typeof extractedOrderSchema>;
+const picksSchema = v.strictObject({
+	picks: v.array(
+		v.strictObject({
+			guessed: v.boolean(),
+			item: v.number(),
+			productId: v.nullable(v.number()),
+		}),
+	),
+});
+
+type ReadOrder = v.InferOutput<typeof readOrderSchema>;
+type ReadItem = v.InferOutput<typeof readItemSchema>;
+
+export type ExtractedOrder = Omit<ReadOrder, "items"> & {
+	items: Array<Omit<ReadItem, "searchText"> & { guessed: boolean; productId: number | null }>;
+};
 
 const formatCatalogRow = (p: CatalogProduct) => {
 	const name = p.name_mn ? `${p.name} (${p.name_mn})` : p.name;
@@ -73,9 +87,7 @@ const formatCatalogRow = (p: CatalogProduct) => {
 	return `${p.id} | ${p.brand} | ${name} | ${p.potency} | ${p.amount} | ${price}${status ? ` | ${status}` : ""}`;
 };
 
-const instructions = (
-	catalog: Array<CatalogProduct>,
-) => `You read a Facebook Messenger chat from "Amerik huns baraa", a Mongolian shop that sells imported vitamins and supplements. ADMIN messages are the shop's admin typing by hand. CUSTOMER messages are the buyer. Messages are numbered #0, #1, ... and photos follow the message they belong to. Messages marked "[empty]" had no captured text or photo (often a thumbs-up, sticker, or an uncaptured historical attachment).
+const readingInstructions = `You read a Facebook Messenger chat from "Amerik huns baraa", a Mongolian shop that sells imported vitamins and supplements. ADMIN messages are the shop's admin typing by hand. CUSTOMER messages are the buyer. Messages are numbered #0, #1, ... and photos follow the message they belong to. Messages marked "[empty]" had no captured text or photo (often a thumbs-up, sticker, or an uncaptured historical attachment).
 
 Return every confirmed order in the chat. An order is confirmed when both hold:
 1. The customer clearly decided to buy specific products ("avii", "avna", "zahialya", picked a numbered option, or paid for them).
@@ -88,11 +100,8 @@ Questions, price checks, stock checks, and customers who only asked, reacted or 
 Fields:
 - confirmedAtMsg: the message number of the first admin agreement after phone and address are both in the chat. If the admin agreed beforehand (e.g. asked for address and phone) and never sent a text reply after both were given, use the customer message that completed phone and address. If phone or address never appears, use the first admin message that agreed to the sale.
 - items: one entry per product.
-  - productId: the catalog id below, or null when no catalog item matches.
-  - guessed: false when the chat or photo settles which product it is. When several distinct products fit equally well (e.g. only "magnesium glycinate 110k"), give the most likely one as productId, preferring status "active", and set guessed to true. When productId is null, set guessed to false.
-  - Products often appear only in photos (price-tagged grids, circled bottles, customer's bottle) or brief Mongolian/English text. Match by brand, name/Mongolian name, potency, pack size, and the admin's unit price.
-  - Even when photos are missing, match the product if the mentioned brand/type/potency plus the admin's unit price uniquely identifies one catalog product. Prices in chat can differ from catalog prices by a few thousand; prices listed as "X (reg Y)" show a sale price and regular price — match against either.
-  - Duplicate catalog listings: when two rows represent the exact same product at the same price (matching either the listed price or the "reg" price), prefer status "active" over "out_of_stock", and "out_of_stock" over "draft". When prices differ, prefer the row whose price (or "reg" price) matches the chat/photo price.
+  - Products often appear only in photos (price-tagged grids, circled bottles, the customer's own bottle) or in brief Mongolian/English text. Work out which product was sold from both.
+  - searchText: what identifies the product, in English as printed on the bottle: brand, product name, strength, form and count, e.g. "Naturebell Magnesium Glycinate 1000 mg 240 capsules". Translate Mongolian names. Include only what the chat or photo shows. When only a type is known, write just that, e.g. "vitamin D3 5000 IU".
   - label: the product as written or shown. qty: count. unitPrice: the admin's price for one unit in ₮, or null.
 - quotedTotal: the admin's final full order total in ₮ (never replace it with a partial payment, deposit, or remaining-balance amount). Admins write thousands, so "120+5=125" is 125000 and deliveryFee is 5000. Other forms: "13*70=910+5", StorePay "+11%=111", a bare "240k", or the customer's own sum the admin confirms. null if no total was ever stated.
 - quotedAtMsg: the message number where the admin stated quotedTotal (the last one if restated), or null when quotedTotal is null.
@@ -105,10 +114,95 @@ Fields:
 - paidAmount: amount in ₮ the customer actually paid when explicitly stated (especially on a partial payment like 250000 out of a 385000 order, or from a receipt/transfer message), or null if unpaid or no amount was stated.
 - cancelled: true only if the customer or admin explicitly cancels the order (e.g. "болилоо", "цуцаллаа", bought elsewhere) after confirmation and before delivery. A stock-delay notice ("irsengui ee" / hasn't arrived yet) without explicit cancellation is not cancelled. cancelledAtMsg is that message's number.
 
-When the chat truly can't settle a field, use null. Don't invent values.
+When the chat truly can't settle a field, use null. Don't invent values.`;
 
-Catalog (id | brand | name | potency | amount | price ₮ | status):
-${catalog.map(formatCatalogRow).join("\n")}`;
+const pickInstructions = `You match products sold in a shop's chat to the shop's catalog. Each numbered item has the product as written in the chat, what identifies it, the price the admin charged for one, and the catalog rows it could be.
+
+Return one pick per item:
+- item: the item number.
+- productId: the id of the row that is the product, or null when no row is. Choose only from that item's own rows.
+- guessed: false when the item settles which row it is. When several distinct products fit equally well (e.g. only "magnesium glycinate 110k"), pick the most likely, preferring status "active", and set guessed to true. false when productId is null.
+
+Match by brand, name, strength, pack size and price. Chat prices can differ from catalog prices by a few thousand; "X (reg Y)" shows a sale price and a regular price, and either can match. A type or brand plus the price is enough when only one row fits. When two rows are the same product at the same price, prefer "active" over "out_of_stock", and "out_of_stock" over "draft". When their prices differ, prefer the row whose price matches.
+
+Rows: id | brand | name | potency | amount | price ₮ | status`;
+
+const CANDIDATES_PER_ITEM = 25;
+
+const searchWords = (text: string) =>
+	text
+		.toLowerCase()
+		.replaceAll(/(\d),(?=\d{3})/g, "$1")
+		.replaceAll(/(\d)(mg|mcg|iu|g|ml|ct|k)\b/g, "$1 $2")
+		.split(/[^\p{L}\p{N}+]+/u)
+		.filter((word) => word.length > 0);
+
+const priceScore = (product: CatalogProduct, unitPrice: number | null) => {
+	if (unitPrice === null) {
+		return 0;
+	}
+	const gap = Math.min(
+		...[product.price, product.compare_at_price ?? product.price].map((price) =>
+			Math.abs(price - unitPrice),
+		),
+	);
+	if (gap === 0) {
+		return 3;
+	}
+	return gap <= 5000 ? 1.5 : 0;
+};
+
+// Rare words such as a brand or an ingredient count more than "vitamin" or "mg".
+export const catalogSearch = (catalog: Array<CatalogProduct>) => {
+	const rows = catalog.map((product) => ({
+		product,
+		words: new Set(
+			searchWords(
+				[product.brand, product.name, product.name_mn, product.potency, product.amount].join(" "),
+			),
+		),
+	}));
+	const rowsWithWord = new Map<string, number>();
+	for (const { words } of rows) {
+		for (const word of words) {
+			rowsWithWord.set(word, (rowsWithWord.get(word) ?? 0) + 1);
+		}
+	}
+	const wordScore = (words: Set<string>, word: string) => {
+		if (words.has(word)) {
+			return Math.log(1 + rows.length / (rowsWithWord.get(word) ?? 1));
+		}
+		const stem = word.slice(0, 5);
+		return word.length > 3 && [...words].some((other) => other.startsWith(stem)) ? 1 : 0;
+	};
+	return (item: { label: string; searchText: string; unitPrice: number | null }) => {
+		const wanted = [...new Set(searchWords(`${item.searchText} ${item.label}`))];
+		return rows
+			.map(({ product, words }) => ({
+				product,
+				score: wanted.reduce(
+					(sum, word) => sum + wordScore(words, word),
+					priceScore(product, item.unitPrice),
+				),
+			}))
+			.filter(({ score }) => score > 0)
+			.toSorted((a, b) => b.score - a.score)
+			.slice(0, CANDIDATES_PER_ITEM)
+			.map(({ product }) => product);
+	};
+};
+
+const pickContent = (items: Array<{ candidates: Array<CatalogProduct>; item: ReadItem }>) =>
+	items
+		.map(({ candidates, item }, i) =>
+			[
+				`Item ${i}: ${item.label}`,
+				`Identified as: ${item.searchText}`,
+				`Price for one: ${item.unitPrice ?? "not stated"}`,
+				...candidates.map(formatCatalogRow),
+			].join("\n"),
+		)
+		.join("\n\n");
 
 const ubTime = (iso: string) =>
 	new Date(new Date(iso).getTime() + 8 * 3_600_000).toISOString().slice(5, 16).replace("T", " ");
@@ -167,6 +261,38 @@ const normalizePhone = (phone: string | null): string | null => {
 	return digits.length > 0 ? digits : null;
 };
 
+const addCounts = (a: number | undefined, b: number | undefined) => (a ?? 0) + (b ?? 0);
+
+const pickProducts = async (input: {
+	catalog: Array<CatalogProduct>;
+	items: Array<ReadItem>;
+	model: LanguageModel;
+	reasoningEffort: ReasoningEffort;
+}) => {
+	const search = catalogSearch(input.catalog);
+	const items = input.items.map((item) => ({ candidates: search(item), item }));
+	const { output, usage } = await generateText({
+		model: input.model,
+		output: Output.object({ schema: valibotSchema(picksSchema) }),
+		prompt: pickContent(items),
+		providerOptions: { openai: { reasoningEffort: input.reasoningEffort } },
+		system: pickInstructions,
+	});
+	const picks = new Map(output.picks.map((pick) => [pick.item, pick]));
+	const matches = items.map(({ candidates }, i) => {
+		const pick = picks.get(i);
+		// An id outside the item's own rows is a model slip, not a product.
+		const product = candidates.find((candidate) => candidate.id === pick?.productId);
+		return product
+			? { guessed: pick?.guessed ?? false, productId: product.id }
+			: { guessed: false, productId: null };
+	});
+	return { matches, usage };
+};
+
+// Reads the chat without the catalog, finds likely rows for each product in
+// code, then asks which row it is. Sending the whole catalog with every chat
+// used most of the bot's shared model quota.
 export const extractOrders = async (input: {
 	catalog: Array<CatalogProduct>;
 	knownCustomer?: KnownCustomerProfile;
@@ -174,23 +300,46 @@ export const extractOrders = async (input: {
 	model: LanguageModel;
 	reasoningEffort?: ReasoningEffort;
 }) => {
-	const effort = input.reasoningEffort ?? "low";
-	const { output, usage } = await generateText({
+	const reasoningEffort = input.reasoningEffort ?? "low";
+	const reading = await generateText({
 		messages: [{ content: chatContent(input.messages, input.knownCustomer), role: "user" }],
 		model: input.model,
-		output: Output.object({ schema: valibotSchema(extractionSchema) }),
-		providerOptions: { openai: { reasoningEffort: effort } },
-		system: instructions(input.catalog),
+		output: Output.object({ schema: valibotSchema(readingSchema) }),
+		providerOptions: { openai: { reasoningEffort } },
+		system: readingInstructions,
 	});
-	const known = new Set(input.catalog.map((p) => p.id));
-	// A productId the catalog doesn't have is a model slip, not a product.
-	const orders = output.orders.map((o) => ({
-		...o,
-		items: o.items.map((i) => ({
-			...i,
-			productId: i.productId !== null && known.has(i.productId) ? i.productId : null,
+	const items = reading.output.orders.flatMap((order) => order.items);
+	const picked =
+		items.length > 0
+			? await pickProducts({ catalog: input.catalog, items, model: input.model, reasoningEffort })
+			: undefined;
+	const matches = new Map(items.map((item, i) => [item, picked?.matches[i]]));
+	const orders: Array<ExtractedOrder> = reading.output.orders.map((order) => ({
+		...order,
+		items: order.items.map((item) => ({
+			guessed: matches.get(item)?.guessed ?? false,
+			label: item.label,
+			productId: matches.get(item)?.productId ?? null,
+			qty: item.qty,
+			unitPrice: item.unitPrice,
 		})),
-		phone: normalizePhone(o.phone),
+		phone: normalizePhone(order.phone),
 	}));
+	const usage = {
+		inputTokenDetails: {
+			cacheReadTokens: addCounts(
+				reading.usage.inputTokenDetails.cacheReadTokens,
+				picked?.usage.inputTokenDetails.cacheReadTokens,
+			),
+		},
+		inputTokens: addCounts(reading.usage.inputTokens, picked?.usage.inputTokens),
+		outputTokenDetails: {
+			reasoningTokens: addCounts(
+				reading.usage.outputTokenDetails.reasoningTokens,
+				picked?.usage.outputTokenDetails.reasoningTokens,
+			),
+		},
+		outputTokens: addCounts(reading.usage.outputTokens, picked?.usage.outputTokens),
+	};
 	return { orders, usage };
 };
