@@ -24,35 +24,87 @@ export const draftMatchesQuote = (draft: Pick<CapturedDraft, "items" | "quotedTo
 	draft.quotedTotal !== null &&
 	ACCEPTED_DELIVERY_FEES.some((fee) => draftSubtotal(draft) + fee === draft.quotedTotal);
 
-export const draftMatchesAmount = (draft: Pick<CapturedDraft, "items">, amount: number) =>
+const draftMatchesAmount = (draft: Pick<CapturedDraft, "items">, amount: number) =>
 	ACCEPTED_DELIVERY_FEES.some(
 		(fee) => Math.abs(draftSubtotal(draft) + fee - amount) <= PAYMENT_AMOUNT_TOLERANCE,
 	);
 
-// Auto-import into Postgres as an unpaid COD order (ready for Admin -> Send to TU)
-// whenever every extracted item matched an active catalog product and either:
-// (a) no total was typed (e.g. thumbs-up confirmation),
-// (b) the quoted total matches catalog + accepted delivery fee, or
-// (c) a verified bank credit matches catalog + accepted delivery fee.
-// Orders with unmatched/inactive items or quote mismatches still park in /courier
-// so missing items aren't shipped blindly.
-export const draftAutoImportable = (
-	draft: Pick<CapturedDraft, "hasUnmatchedItems" | "items" | "quotedTotal">,
-	bankAmount?: number,
-) => {
-	if (draft.hasUnmatchedItems) {
-		return false;
+type PricedDraft = Pick<CapturedDraft, "items" | "pickup" | "quotedTotal">;
+
+// What the customer owes. The admin's own total wins over the catalog, because
+// she sells at Facebook prices and adds the StorePay fee herself. Before she
+// states a full total, a quote equal to the bare product price gets the usual
+// chat delivery fee, which keeps later payments within the bank tolerance.
+export const draftAgreedTotal = (draft: PricedDraft, bankAmount?: number): number => {
+	const subtotal = draftSubtotal(draft);
+	if (draft.quotedTotal === null) {
+		return draft.pickup ? subtotal : draftCatalogTotal(draft);
 	}
-	if (draft.quotedTotal === null || draftMatchesQuote(draft)) {
-		return true;
+	if (
+		bankAmount !== undefined &&
+		Math.abs(draft.quotedTotal - bankAmount) > PAYMENT_AMOUNT_TOLERANCE &&
+		draftMatchesAmount(draft, bankAmount)
+	) {
+		return bankAmount;
 	}
-	return bankAmount !== undefined && draftMatchesAmount(draft, bankAmount);
+	return draft.quotedTotal === subtotal && !draft.pickup
+		? subtotal + ACCEPTED_DELIVERY_FEES[0]
+		: draft.quotedTotal;
 };
 
-const draftOrderNotes = (draft: CapturedDraft, catalogTotal: number): string | undefined => {
+// Beyond this the products are probably wrong, not the price. Price changes
+// and the 11% StorePay fee stay well inside it.
+const MAX_TOTAL_DRIFT = 0.2;
+
+export const DRAFT_PROBLEM_LABELS = {
+	create_failed: "Захиалга үүсгэхэд алдаа гарсан",
+	no_address: "Хаяг алга",
+	no_phone: "Утасны дугаар алга",
+	total_far_off: "Чатад хэлсэн дүн барааны үнээс хол зөрсөн",
+	unknown_product: "Бараа дэлгүүрт олдсонгүй",
+	unsure_product: "Аль бараа болох нь тодорхойгүй",
+} as const;
+
+export type DraftProblem = keyof typeof DRAFT_PROBLEM_LABELS;
+
+// Why a chat sale can't become an order yet, or undefined when it can. Later
+// messages in the chat re-read the sale, so most of these clear on their own.
+// Once the customer has paid, the sale is certain: an order with a guessed
+// product or no address, both written in its notes, beats no order at all.
+export const draftProblem = (
+	draft: Pick<
+		CapturedDraft,
+		| "address"
+		| "guessedLabels"
+		| "hasUnmatchedItems"
+		| "items"
+		| "paymentSent"
+		| "phone"
+		| "pickup"
+		| "quotedTotal"
+	>,
+	bankAmount?: number,
+): DraftProblem | undefined => {
+	const paid = draft.paymentSent || bankAmount !== undefined;
+	const catalogTotal = draftSubtotal(draft) + (draft.pickup ? 0 : deliveryFee);
+	const drift = Math.abs(draftAgreedTotal(draft, bankAmount) - catalogTotal) / catalogTotal;
+	const checks: Array<[DraftProblem, boolean]> = [
+		["unknown_product", draft.hasUnmatchedItems || draft.items.length === 0],
+		["no_phone", draft.phone === ""],
+		["total_far_off", drift > MAX_TOTAL_DRIFT],
+		["no_address", draft.address === "" && !draft.pickup && !paid],
+		["unsure_product", draft.guessedLabels.length > 0 && !paid],
+	];
+	return checks.find(([, failed]) => failed)?.[0];
+};
+
+const draftOrderNotes = (draft: CapturedDraft, agreedTotal: number): string | undefined => {
 	const parts: Array<string> = [];
-	if (draft.quotedTotal !== null && draft.quotedTotal !== catalogTotal) {
-		parts.push(`Чатад хэлсэн дүн: ${mnt(draft.quotedTotal)}`);
+	if (agreedTotal !== draftCatalogTotal(draft)) {
+		parts.push(`Чатад хэлсэн дүн: ${mnt(agreedTotal)}`);
+	}
+	if (draft.guessedLabels.length > 0) {
+		parts.push(`Барааг таамагласан, шалгаарай: ${draft.guessedLabels.join(", ")}`);
 	}
 	if (draft.paymentSent) {
 		parts.push("Чатад төлбөр илгээсэн");
@@ -60,19 +112,24 @@ const draftOrderNotes = (draft: CapturedDraft, catalogTotal: number): string | u
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 };
 
+const draftAddress = (draft: CapturedDraft): string =>
+	draft.address || (draft.pickup ? "Очиж авна" : "Хаяг чатад байхгүй");
+
 // Creates the DB order for a hand-closed draft and records it with seq 0.
 export const createDraftOrder = async (
 	env: Env,
 	draft: CapturedDraft,
 	source: "auto" | "courier",
+	bankAmount?: number,
 ) => {
 	const countryside = isCountrysideAddress(draft.address);
-	const catalogTotal = draftCatalogTotal(draft);
-	const notes = draftOrderNotes(draft, catalogTotal);
+	const agreedTotal = draftAgreedTotal(draft, bankAmount);
+	const notes = draftOrderNotes(draft, agreedTotal);
 	const { orderNumber } = await getStoreBackend(env).placeOrder(
 		{
-			address: draft.address,
-			fulfillment: "courier",
+			address: draftAddress(draft),
+			agreedTotal,
+			fulfillment: draft.pickup ? "pickup" : "courier",
 			lines: draft.items.map((i) => ({ productId: i.productId, quantity: i.qty })),
 			notes,
 			phone: draft.phone,
@@ -85,7 +142,7 @@ export const createDraftOrder = async (
 	await ingress.aliasDispatchedOrder({
 		orderNumber,
 		seq: 0,
-		total: catalogTotal,
+		total: agreedTotal,
 		ubDate: ubClock().date,
 	});
 	const resolved = await ingress.resolveThread(draft.conversationId);
@@ -114,6 +171,10 @@ export const importCapturedDraft = async (env: Env, draftKey: string) => {
 	const draft = await bridge.claimCapturedDraft(draftKey);
 	if (draft === undefined) {
 		return { message: "Ноорог олдсонгүй эсвэл аль хэдийн шийдсэн", ok: false };
+	}
+	if (draft.phone === "" || draft.items.length === 0) {
+		await bridge.markCapturedDraft(draftKey, "pending");
+		return { message: "Утас эсвэл бараа дутуу тул админаас гараар бүртгэнэ үү", ok: false };
 	}
 	let orderNumber: string;
 	try {

@@ -60,7 +60,7 @@ function normalizeCartProducts(products: Array<{ productId: number; quantity: nu
 async function prepareOrderCheckout(
 	ctx: Context,
 	normalizedProducts: Array<CartLine>,
-	expectedTotal?: number,
+	opts: { agreedTotal?: number; expectedTotal?: number },
 ) {
 	if (normalizedProducts.length === 0) {
 		throw new TRPCError({
@@ -87,6 +87,10 @@ async function prepareOrderCheckout(
 	const productById = new Map<number, CheckoutProduct>(
 		products.map((product) => [product.id, product]),
 	);
+	// The admin has already sold these, so the stock number can't refuse the order.
+	if (opts.agreedTotal !== undefined) {
+		return { productById, total: opts.agreedTotal };
+	}
 	for (const item of normalizedProducts) {
 		const product = productById.get(item.productId);
 		if (!product || product.status !== "active" || product.stock < item.quantity) {
@@ -100,7 +104,7 @@ async function prepareOrderCheckout(
 		return acc + (productById.get(item.productId)?.price ?? 0) * item.quantity;
 	}, 0);
 	const total = productsTotal + deliveryFee;
-	if (expectedTotal !== undefined && expectedTotal !== total) {
+	if (opts.expectedTotal !== undefined && opts.expectedTotal !== total) {
 		throw new TRPCError({ code: "CONFLICT", message: "checkout_total_changed" });
 	}
 	return { productById, total };
@@ -114,6 +118,20 @@ const isAuthenticatedBot = async (ctx: Context): Promise<boolean> => {
 	const token = ctx.c.env.ADMIN_BOT_TOKEN;
 	const provided = ctx.c.req.header("X-Admin-Bot-Token");
 	return Boolean(token && provided && (await timingSafeEqual(token, provided)));
+};
+
+const checkoutOptions = (input: v.InferOutput<typeof newOrderSchema>, botAuthed: boolean) => {
+	const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
+	const provider: "qpay" | "transfer" =
+		botAuthed && input.paymentProvider === "transfer" ? "transfer" : "qpay";
+	return {
+		agreedTotal: botAuthed ? input.agreedTotal : undefined,
+		payAfterDelivery: botAuthed && input.payAfterDelivery === true,
+		pickup: botAuthed && input.pickup === true,
+		provider,
+		// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
+		source,
+	};
 };
 
 async function upsertCheckoutCustomer(
@@ -261,6 +279,7 @@ async function insertFreshCheckout(
 		orderNumber: string;
 		payAfterDelivery: boolean;
 		paymentNumberGenerated: string;
+		pickup: boolean;
 		productById: Map<number, CheckoutProduct>;
 		provider: "qpay" | "transfer";
 		source: OrderSource;
@@ -273,7 +292,7 @@ async function insertFreshCheckout(
 			address: input.address,
 			addressZoneId: input.addressZoneId ?? null,
 			customerPhone: params.customerPhone,
-			deliveryProvider: "tu-delivery",
+			deliveryProvider: params.pickup ? "pick-up" : "tu-delivery",
 			notes: input.notes ?? null,
 			orderNumber: params.orderNumber,
 			source: params.source,
@@ -321,6 +340,7 @@ async function executeCheckoutTransaction(
 		orderNumber: string;
 		payAfterDelivery: boolean;
 		paymentNumberGenerated: string;
+		pickup: boolean;
 		productById: Map<number, CheckoutProduct>;
 		provider: "qpay" | "transfer";
 		source: OrderSource;
@@ -447,27 +467,25 @@ export const order = router({
 		const startTime = performance.now();
 		try {
 			const normalizedProducts = normalizeCartProducts(input.products);
-			const { productById, total } = await prepareOrderCheckout(
-				ctx,
-				normalizedProducts,
-				input.expectedTotal,
+			const { agreedTotal, payAfterDelivery, pickup, provider, source } = checkoutOptions(
+				input,
+				await isAuthenticatedBot(ctx),
 			);
+			const { productById, total } = await prepareOrderCheckout(ctx, normalizedProducts, {
+				agreedTotal,
+				expectedTotal: input.expectedTotal,
+			});
 			const orderNumber = generateOrderNumber();
 			const paymentNumberGenerated = generatePaymentNumber();
 			const customerPhone = Number(input.phoneNumber);
 			const submittedFingerprint = cartFingerprint(normalizedProducts);
-			const botAuthed = await isAuthenticatedBot(ctx);
-			// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
-			const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
-			const payAfterDelivery = botAuthed && input.payAfterDelivery === true;
-			const provider: "qpay" | "transfer" =
-				botAuthed && input.paymentProvider === "transfer" ? "transfer" : "qpay";
 			const txResult = await executeCheckoutTransaction(ctx, input, {
 				customerPhone,
 				normalizedProducts,
 				orderNumber,
 				payAfterDelivery,
 				paymentNumberGenerated,
+				pickup,
 				productById,
 				provider,
 				source,

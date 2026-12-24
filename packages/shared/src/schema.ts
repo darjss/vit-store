@@ -296,6 +296,9 @@ export const phoneSchema = v.pipe(
 export const newOrderSchema = v.object({
 	address: v.string(),
 	addressZoneId: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.finite())),
+	// The total the admin already agreed with the customer in a chat. Records the
+	// sale at that total without checking stock. Honored only for the Messenger worker.
+	agreedTotal: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1))),
 	expectedTotal: v.optional(v.pipe(v.number(), v.integer(), v.minValue(0))),
 	notes: v.optional(v.string()),
 	payAfterDelivery: v.optional(v.boolean()),
@@ -312,7 +315,8 @@ export const newOrderSchema = v.object({
 			quantity: v.number(),
 		}),
 	),
-	// Honored only for the authenticated Messenger worker.
+	// Honored only for the authenticated Messenger worker, like source.
+	pickup: v.optional(v.boolean()),
 	source: v.optional(v.picklist(["messenger", "admin"])),
 });
 
