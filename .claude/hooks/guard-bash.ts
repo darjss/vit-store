@@ -71,14 +71,6 @@ const block = (reason: string): never => {
 	process.exit(2);
 };
 
-if (/\bpython3?\s+-(?:\s|$)/u.test(command)) {
-	block("no `python3 -` scripts. Edit files with the Edit tool or ast-grep.");
-}
-
-if (/\bsed\b[^|;&]*?\s(?:-[a-zA-Z]*i|--in-place)/u.test(command)) {
-	block("no `sed -i`. Edit files with the Edit tool or ast-grep.");
-}
-
 const target = writeTargets.find(insideRepo);
 if (target !== undefined) {
 	block(`no shell redirect/tee into ${target}. Write repo files with the Write or Edit tool.`);
