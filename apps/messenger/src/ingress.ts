@@ -17,6 +17,8 @@ import {
 	formatDailySummary,
 	SUMMARY_INLINE_BUTTONS,
 } from "./ops";
+import { purchaseConfig } from "./purchase-events";
+import { type PurchaseChat, PurchaseStore, purchaseTick } from "./purchases";
 import { sendTelegramOpsNote } from "./telegram";
 import { typing } from "./zernio";
 
@@ -72,6 +74,8 @@ const toEvent = (message: Message): InboundItem =>
 // to the Zernio adapter so Chat SDK burst handling runs unchanged.
 export class Ingress extends Agent<Env> {
 	private bot?: Chat<{ zernio: ReturnType<typeof createZernioAdapter> }>;
+	private readonly purchases = new PurchaseStore(this);
+	private purchasesRunning = false;
 
 	onStart() {
 		const zernio = createZernioAdapter({
@@ -179,6 +183,7 @@ export class Ingress extends Agent<Env> {
 		if (!orderThreadCols.has("ad_id")) {
 			void this.sql`ALTER TABLE order_threads ADD COLUMN ad_id TEXT`;
 		}
+		this.purchases.migrate();
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS courier_marks (
 				order_number TEXT PRIMARY KEY,
@@ -237,6 +242,7 @@ export class Ingress extends Agent<Env> {
 	private touchThread(threadId: string, event: ZernioMessageEvent): void {
 		const customerName =
 			event.conversation.participantName?.trim() || event.message.sender?.name?.trim() || null;
+		// On Messenger this is the customer's page-scoped id.
 		const platformConversationId = event.conversation.platformConversationId?.trim() || null;
 		const adId = referralAdId(event);
 		const conversationId = event.message.conversationId ?? event.conversation.id;
@@ -744,6 +750,55 @@ export class Ingress extends Agent<Env> {
 		if (sent?.ok) {
 			this.setOpsMeta("last_digest_slot", slot);
 		}
+	}
+
+	// ─── Purchases for Meta ads ──────────────────────────────────────────────
+
+	async reportPurchases(): Promise<void> {
+		if (this.purchasesRunning) {
+			return;
+		}
+		this.purchasesRunning = true;
+		try {
+			await purchaseTick({
+				chatOf: (order) => this.purchaseChat(order),
+				env: this.env,
+				store: this.purchases,
+			});
+		} catch (error) {
+			logError({ error: errorFields(error), event: "error", where: "report_purchases" });
+		} finally {
+			this.purchasesRunning = false;
+		}
+	}
+
+	purchaseStatus() {
+		return { on: purchaseConfig(this.env) !== undefined, ...this.purchases.status() };
+	}
+
+	// Orders made in a chat carry their thread. Orders Mom typed are matched by
+	// the phone the customer gave in a chat.
+	private purchaseChat(order: DispatchableOrder): PurchaseChat | undefined {
+		const own = this.sql<{ ad_id: string | null; thread_id: string }>`
+			SELECT thread_id, ad_id FROM order_threads WHERE order_number = ${order.orderNumber}`[0];
+		const threadId =
+			own?.thread_id ??
+			(order.customerPhone
+				? this.resolvePhoneConversation(order.customerPhone)?.threadId
+				: undefined);
+		const parsed = threadId === undefined ? null : parseThreadParts(threadId);
+		if (threadId === undefined || parsed === null) {
+			return undefined;
+		}
+		const thread = this.sql<{ last_at: number; platform_conversation_id: string | null }>`
+			SELECT last_at, platform_conversation_id FROM threads WHERE thread_id = ${threadId}`[0];
+		return {
+			accountId: parsed.accountId,
+			adId: own?.ad_id ?? this.threadAdId(threadId),
+			direct: own !== undefined,
+			lastAt: thread?.last_at,
+			psid: thread?.platform_conversation_id ?? parsed.conversationId,
+		};
 	}
 
 	private threadAdId(threadId: string): string | undefined {

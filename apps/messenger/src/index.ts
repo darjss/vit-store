@@ -167,6 +167,10 @@ const adminIngress = async (request: Request, env: Env, url: URL): Promise<Respo
 		const ingress = await getAgentByName(env.Ingress, "default");
 		return Response.json(await ingress.seedPhones(parsed.output.entries));
 	}
+	if (url.pathname === "/admin/ingress/purchases" && request.method === "GET") {
+		const ingress = await getAgentByName(env.Ingress, "default");
+		return Response.json(await ingress.purchaseStatus());
+	}
 	return new Response("not found", { status: 404 });
 };
 
@@ -241,7 +245,7 @@ export default {
 			getAgentByName(env.OrderBridge, "default"),
 			getAgentByName(env.Ingress, "default"),
 		]);
-		await Promise.all([bridge.tick(), ingress.opsTick()]);
+		await Promise.all([bridge.tick(), ingress.opsTick(), ingress.reportPurchases()]);
 	},
 } satisfies ExportedHandler<Env>;
 

@@ -9,6 +9,8 @@ Guidance for both bots (customer Facebook Messenger + Telegram admin bot), `Orde
 - **Code-owned money & fixed copy:** taps, orders, and payments run as code paths (`src/conversation*.ts`, `src/bridge/drafts.ts`). The model never computes totals or creates orders directly. Customer-facing fixed text lives in `src/copy.ts` and is owner-approved — ask before rewording.
 - **Idempotent sends:** every outbound send goes through `sendPart` with a deterministic `<turnId>:<part>` key backed by the `outbox` table.
 
+- **Purchases for Meta ads (`src/purchases.ts`):** the 5-minute cron reports chat orders through Zernio's `POST /v1/events`, one hour after the order, once per order and once per buyer in 7 days. Website orders are never reported here. Only the total and the buyer's page-scoped id are sent. Off while `META_PURCHASES_SINCE` is empty. `GET /admin/ingress/purchases` (bearer `ADMIN_TOKEN`) lists sent, skipped and failed orders with the reason.
+
 ## Local ops DuckDB (`vit-ops`)
 
 Use `vit-ops` first for live ops, customer chats, orders, payments, or LLM tool-call debugging instead of writing ad-hoc Zernio / Postgres / CF telemetry scripts. A 5-minute `systemd --user` timer (`vit-ops-sync.timer`) incrementally syncs Zernio chats, Messenger DO SQLite transcripts (`/admin/conversations` + `/transcript`), and Postgres `orders_snapshot` (30d) into `~/dev/scratchpad/vit-store/ops.duckdb`:

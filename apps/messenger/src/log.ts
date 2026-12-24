@@ -168,6 +168,13 @@ export type LogEvent =
 			status?: string;
 			thread: string;
 	  }
+	| {
+			ad_id?: string;
+			event: "purchase";
+			order_number: string;
+			outcome: "failed" | "rejected" | "retry" | "sent" | "skipped";
+			reason?: string;
+	  }
 	| { event: "recover"; rows: number; thread: string }
 	| {
 			error?: { message: string; name: string };
