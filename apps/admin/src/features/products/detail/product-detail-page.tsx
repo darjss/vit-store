@@ -32,8 +32,11 @@ import { trpc } from "@/utils/trpc";
 
 function StockRow({ productId, stock }: { productId: number; stock: number }) {
 	const note =
-		stock === 0
-			? { className: "text-red-700", text: "Дууссан" }
+		stock <= 0
+			? {
+					className: "text-red-700",
+					text: stock === 0 ? "Дууссан" : `${stock} ширхэг (тоо буруу)`,
+				}
 			: stock <= 2
 				? { className: "text-amber-700", text: "Цөөн" }
 				: { className: "text-foreground", text: `${stock} ширхэг` };

@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import { db } from "~/db/client";
 import {
 	KhanBankCreditsTable,
@@ -9,6 +9,7 @@ import {
 	PaymentNotificationOutboxTable,
 	PaymentsTable,
 	ProductImagesTable,
+	ProductsTable,
 	PurchaseItemsTable,
 	PurchaseReceiptItemsTable,
 	SalesTable,
@@ -482,22 +483,14 @@ export const paymentQueries = {
 					},
 				});
 
-				// Stock is decremented by the conditional UPDATE below, which is
-				// the real guard (it re-checks status = active AND stock >=
-				// quantity atomically). A non-locked pre-check here would only
-				// give an earlier error for impossible inputs and cannot prevent
-				// races, so it is intentionally omitted (F6).
+				// The money already arrived, so stock never blocks the confirm.
+				// Stock below zero means the count is wrong or the item is oversold;
+				// confirmPaymentAndNotify reports it.
 				for (const detail of orderDetails) {
-					const updatedProduct = await applyStockTransition(tx, {
+					await applyStockTransition(tx, {
 						delta: -detail.quantity,
 						productId: detail.product.id,
-						requireActive: true,
-						requireNonNegative: true,
 					});
-
-					if (!updatedProduct) {
-						throw new Error(`Insufficient stock for product ${detail.product.id}`);
-					}
 
 					const productCost = await getAverageCostOfProduct(tx, detail.product.id, new Date());
 
@@ -533,6 +526,27 @@ export const paymentQueries = {
 				paymentNumber: PaymentsTable.paymentNumber,
 			});
 			return result[0];
+		},
+		// Lines of this order whose product went below zero with this order, so
+		// each product is reported once and not again on every later sale.
+		async getNewlyOversoldLines(orderId: number) {
+			const lines = await db()
+				.select({
+					name: ProductsTable.name,
+					productId: ProductsTable.id,
+					quantity: OrderDetailsTable.quantity,
+					stock: ProductsTable.stock,
+				})
+				.from(OrderDetailsTable)
+				.innerJoin(ProductsTable, eq(ProductsTable.id, OrderDetailsTable.productId))
+				.where(
+					and(
+						eq(OrderDetailsTable.orderId, orderId),
+						isNull(OrderDetailsTable.deletedAt),
+						lt(ProductsTable.stock, 0),
+					),
+				);
+			return lines.filter((line) => line.stock + line.quantity >= 0);
 		},
 		// Returns the new row id, or null when the fingerprint is already stored.
 		async getKhanCreditByFingerprint(fingerprint: string) {

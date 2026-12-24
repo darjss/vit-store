@@ -431,6 +431,7 @@ export const orderQueries = {
 				.select({
 					deletedAt: OrdersTable.deletedAt,
 					id: OrdersTable.id,
+					orderNumber: OrdersTable.orderNumber,
 					status: OrdersTable.status,
 				})
 				.from(OrdersTable)

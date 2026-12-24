@@ -5,6 +5,7 @@ import {
 	type DetailedOrderNotificationInput,
 	sendDetailedOrderNotification,
 } from "~/lib/integrations/admin-notifications";
+import { sendTelegramText } from "~/lib/integrations/admin-notifications/telegram";
 import { trackPaymentConfirmedServerSide } from "~/lib/integrations/posthog";
 import { KhanCreditAlreadyUsedError } from "~/lib/payments/khan-credit";
 import { paymentQueries } from "~/queries/payments";
@@ -63,6 +64,26 @@ export async function trackAdminConfirmedPayment(paymentNumber: string) {
 	}
 }
 
+// Payment never waits for stock, so a wrong count shows up here instead of as
+// a refused payment. The confirm has already committed; a failed alert must not undo it.
+export const reportOversold = async (order: { id: number; orderNumber: string }) => {
+	try {
+		const lines = await paymentQueries.store.getNewlyOversoldLines(order.id);
+		if (lines.length === 0) {
+			return;
+		}
+		await sendTelegramText(
+			[
+				`⚠️ Үлдэгдэл хасах руу орлоо (№${order.orderNumber})`,
+				...lines.map((line) => `• ${line.name.slice(0, 80)} (${line.productId}): ${line.stock}`),
+				"Төлбөр бүртгэгдсэн. Тавиурын тоог шалгаж засаарай.",
+			].join("\n"),
+		);
+	} catch {
+		// The dashboard still shows the negative stock.
+	}
+};
+
 export async function confirmPaymentAndNotify({
 	khanCreditIds,
 	paymentNumber,
@@ -95,6 +116,7 @@ export async function confirmPaymentAndNotify({
 	// one would leave a stale price/stock on the storefront.
 	const stockedProductIds = paymentInfo.order.orderDetails.map((detail) => detail.product.id);
 	await purgeCatalogCacheGlobal(stockedProductIds);
+	await reportOversold(paymentInfo.order);
 
 	// Messenger bot orders already notify Telegram via apps/messenger and
 	// auto-dispatch product cards to the packer; skip the duplicate server alert.
