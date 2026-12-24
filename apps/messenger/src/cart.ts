@@ -92,12 +92,13 @@ export const isIncompleteUbAddress = (address: string, note?: string): boolean =
 
 // Code-only affirmative confirmation matcher (used only when the bot just sent
 // a confirm summary for the current revision and no attachments are present).
+// Every word must be a yes: "за зөв, захиалъя" passes, "за асуугаад хэлье" doesn't.
 const AFFIRMATIVE_RE =
-	/^(?:(?:за|za)\s+)?(?:за|za|тийм|тийм\s*ээ|tiim|tiimee|ок|ok|болно|bolno|авъя|авья|avya|авна|avna|зөв|zuv|захиал(?:ъя|ья|на)|zahial(?:ya|na)|явуулаарай)$/u;
+	/^(?:(?:за|za|яг|yag|тийм|тийм\s*ээ|tiim|tiimee|ок|ok|болно|bolno|авъя|авья|avya|авна|avna|зөв|zuv|захиал(?:ъя|ья|на)|zahial(?:ya|na)|явуулаарай)(?:[\s,.!]+|$))+$/u;
 
 export const isAffirmativeConfirm = (text: string): boolean => {
 	const trimmed = text.trim();
-	if (trimmed.length === 0 || trimmed.length > 20) {
+	if (trimmed.length === 0 || trimmed.length > 30) {
 		return false;
 	}
 	const cleaned = trimmed
