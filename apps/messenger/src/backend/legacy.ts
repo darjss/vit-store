@@ -173,11 +173,13 @@ export class LegacyTrpcBackend implements StoreBackend {
 			{
 				address: input.address,
 				addressZoneId: input.addressZoneId,
+				agreedTotal: input.agreedTotal,
 				expectedTotal: input.expectedTotal,
 				notes: input.notes,
 				payAfterDelivery: (input.terms ?? "cod") === "cod",
 				paymentProvider: "transfer",
 				phoneNumber: input.phone,
+				pickup: input.fulfillment === "pickup",
 				products: input.lines.map((line) => ({
 					productId: line.productId,
 					quantity: line.quantity,

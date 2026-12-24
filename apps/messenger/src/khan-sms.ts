@@ -33,11 +33,11 @@ const notifyCustomer = async (env: Env, orderNumber: string, phone: string) => {
 	return res.sent;
 };
 
-const reconcileUnmatchedCredit = async (
+const rereadChat = async (
 	env: Env,
 	amount: number,
 	phones: Array<string>,
-): Promise<void> => {
+): Promise<string | undefined> => {
 	const ingress = await getAgentByName(env.Ingress, "default");
 	for (const phone of phones) {
 		const target = await ingress.resolvePhoneConversation(phone);
@@ -52,8 +52,27 @@ const reconcileUnmatchedCredit = async (
 			customerName: target.customerName,
 			phone,
 		});
+		return target.customerName;
+	}
+	return undefined;
+};
+
+// Re-reads the customer's chat, which creates a missing order and lets it claim
+// this credit. Recording the same SMS again only looks up that result. A credit
+// that still pays nothing is reported to Telegram.
+const reconcileUnmatchedCredit = async (
+	env: Env,
+	client: NonNullable<ReturnType<typeof botClient>>,
+	text: string,
+	credit: { amount: number; creditId: number; phones: Array<string> },
+): Promise<void> => {
+	const customerName = await rereadChat(env, credit.amount, credit.phones);
+	const again = await client.payment.recordKhanCredit.mutate({ text }, { signal: withTimeout() });
+	if (again.status !== "unmatched") {
 		return;
 	}
+	const bridge = await getAgentByName(env.OrderBridge, "default");
+	await bridge.reportOrphanCredit({ ...credit, customerName });
 };
 
 export const khanSmsWebhook = async (
@@ -86,8 +105,12 @@ export const khanSmsWebhook = async (
 			result.status === "confirmed"
 				? await notifyCustomer(env, result.orderNumber, result.phone)
 				: false;
-		if (result.status === "unmatched" && result.phones.length > 0) {
-			const task = reconcileUnmatchedCredit(env, result.amount, result.phones).catch((error) => {
+		if (result.status === "unmatched") {
+			const task = reconcileUnmatchedCredit(env, client, parsed.output.text, {
+				amount: result.amount,
+				creditId: result.creditId,
+				phones: result.phones,
+			}).catch((error) => {
 				logError({
 					error: errorFields(error),
 					event: "khan_sms",

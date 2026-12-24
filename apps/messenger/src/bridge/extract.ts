@@ -43,6 +43,7 @@ const extractedOrderSchema = v.strictObject({
 	deliveryFee: v.nullable(v.number()),
 	items: v.array(
 		v.strictObject({
+			guessed: v.boolean(),
 			label: v.string(),
 			productId: v.nullable(v.number()),
 			qty: v.number(),
@@ -76,24 +77,26 @@ const instructions = (
 	catalog: Array<CatalogProduct>,
 ) => `You read a Facebook Messenger chat from "Amerik huns baraa", a Mongolian shop that sells imported vitamins and supplements. ADMIN messages are the shop's admin typing by hand. CUSTOMER messages are the buyer. Messages are numbered #0, #1, ... and photos follow the message they belong to. Messages marked "[empty]" had no captured text or photo (often a thumbs-up, sticker, or an uncaptured historical attachment).
 
-Return every confirmed order in the chat. An order is confirmed when all three hold:
-1. The customer gave a phone number (or a Known repeat customer profile is provided above the messages and the customer confirmed a repeat order without re-typing it).
-2. The customer gave a delivery address, clearly chose pick-up, or is a known repeat customer confirming a repeat order without giving a new address.
-3. The admin agreed to take the order: either replied after phone and address were given (said za/ok/болсон, scheduled delivery, quoted a total, or sent bank details), OR agreed beforehand by asking for the customer's address and phone ("hayag utsaa uldeegeerei") and the customer then provided both.
+Return every confirmed order in the chat. An order is confirmed when both hold:
+1. The customer clearly decided to buy specific products ("avii", "avna", "zahialya", picked a numbered option, or paid for them).
+2. The admin agreed to the sale after that decision: said za/ok/болсон about taking it, scheduled delivery or pick-up, quoted a full total, sent bank details, sent the StorePay / zary.mn link for it, or acknowledged a payment. When the admin asked for the address and phone beforehand ("hayag utsaa uldeegeerei") and the customer then provided both, that also counts.
 
-Questions, price checks, and chats where phone or address/pick-up is missing are not orders. Never invent an order just because a repeat customer profile is provided — the recent messages must still clearly confirm a new order. Return {"orders": []} for non-orders. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents. Swapping or returning a product from an earlier order is not a new order.
+Phone and address are usually in the chat, but regular customers, pick-ups and StorePay / zary.mn sales often leave them out. A sale like that is still an order: return it and set the missing phone or address to null. When a Known repeat customer profile is provided above the messages, use it for a repeat order without re-typed details.
+
+Questions, price checks, stock checks, and customers who only asked, reacted or went quiet after a price are not orders. When the admin's only reply to the customer's decision was asking for the address or phone ("hayag utsaa uldeegeerei") and the customer never answered with either, it is not an order yet. An automatic "Зөв бол За гэж бичээрэй" summary with no answer from the customer is not an order. Never invent an order just because a repeat customer profile is provided — the recent messages must still clearly confirm a new order. Return {"orders": []} for non-orders. A chat can hold more than one order, for example a repeat order days later. Changes before the admin's final quote are one order with the final contents. Swapping or returning a product from an earlier order is not a new order.
 
 Fields:
-- confirmedAtMsg: the message number of the first admin agreement after phone and address are both in the chat. If the admin agreed beforehand (e.g. asked for address and phone) and never sent a text reply after both were given, use the customer message that completed phone and address.
+- confirmedAtMsg: the message number of the first admin agreement after phone and address are both in the chat. If the admin agreed beforehand (e.g. asked for address and phone) and never sent a text reply after both were given, use the customer message that completed phone and address. If phone or address never appears, use the first admin message that agreed to the sale.
 - items: one entry per product.
-  - productId: the catalog id below, or null when no catalog item matches or multiple distinct products tie.
+  - productId: the catalog id below, or null when no catalog item matches.
+  - guessed: false when the chat or photo settles which product it is. When several distinct products fit equally well (e.g. only "magnesium glycinate 110k"), give the most likely one as productId, preferring status "active", and set guessed to true. When productId is null, set guessed to false.
   - Products often appear only in photos (price-tagged grids, circled bottles, customer's bottle) or brief Mongolian/English text. Match by brand, name/Mongolian name, potency, pack size, and the admin's unit price.
   - Even when photos are missing, match the product if the mentioned brand/type/potency plus the admin's unit price uniquely identifies one catalog product. Prices in chat can differ from catalog prices by a few thousand; prices listed as "X (reg Y)" show a sale price and regular price — match against either.
   - Duplicate catalog listings: when two rows represent the exact same product at the same price (matching either the listed price or the "reg" price), prefer status "active" over "out_of_stock", and "out_of_stock" over "draft". When prices differ, prefer the row whose price (or "reg" price) matches the chat/photo price.
   - label: the product as written or shown. qty: count. unitPrice: the admin's price for one unit in ₮, or null.
 - quotedTotal: the admin's final full order total in ₮ (never replace it with a partial payment, deposit, or remaining-balance amount). Admins write thousands, so "120+5=125" is 125000 and deliveryFee is 5000. Other forms: "13*70=910+5", StorePay "+11%=111", a bare "240k", or the customer's own sum the admin confirms. null if no total was ever stated.
 - quotedAtMsg: the message number where the admin stated quotedTotal (the last one if restated), or null when quotedTotal is null.
-- deliveryFee: the delivery fee in the quote in ₮, or null.
+- deliveryFee: the delivery fee in the quote in ₮, 0 when the admin said delivery is free or already included, or null when delivery was not mentioned.
 - phone: the delivery phone, digits only (first phone if the customer gave two).
 - address: the delivery address, shortened to one line, as written. Leave null when pickup is true, even if a saved address is on file.
 - pickup: true if the customer picks it up.

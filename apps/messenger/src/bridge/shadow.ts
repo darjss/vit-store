@@ -7,7 +7,17 @@ import { amountMatchesOrder } from "../conversation-payments";
 import { accountIds, type Env, zernioBaseUrl } from "../env";
 import { errorFields, log, logError } from "../log";
 import { botClient, withTimeout } from "../store";
-import { createDraftOrder, draftAutoImportable, draftCatalogTotal } from "./drafts";
+import { mnt } from "../copy";
+import { type ChatSaleStats, ubClock } from "../ops";
+import { sendTelegramOpsNote } from "../telegram";
+import {
+	createDraftOrder,
+	DRAFT_PROBLEM_LABELS,
+	draftAgreedTotal,
+	draftBankAmount,
+	type DraftProblem,
+	draftProblem,
+} from "./drafts";
 import {
 	type CatalogProduct,
 	type ChatMessage,
@@ -60,6 +70,9 @@ const SCHEDULE_DEBOUNCE_SECONDS = 45;
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60_000;
 const SEVENTY_TWO_HOURS_MS = 72 * 60 * 60_000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60_000;
+// Long enough for the admin's next messages to settle most sales by themselves.
+const STUCK_DRAFT_MS = 2 * 60 * 60_000;
+const MAX_STUCK_ALERTS_PER_TICK = 5;
 
 export type CapturedDraftItem = {
 	label: string;
@@ -75,13 +88,17 @@ export type CapturedDraft = {
 	customerName: string;
 	deliveryFee: number | null;
 	draftKey: string;
+	guessedLabels: Array<string>;
 	hasUnmatchedItems: boolean;
 	items: Array<CapturedDraftItem>;
 	orderNumber: string | null;
 	paymentSent: boolean;
 	phone: string;
+	pickup: boolean;
+	problem: DraftProblem | null;
 	quotedTotal: number | null;
 	status: string;
+	unknownLabels: Array<string>;
 };
 
 const capturedDraftItemsSchema = v.array(
@@ -93,6 +110,24 @@ const capturedDraftItemsSchema = v.array(
 	}),
 );
 
+const labelsSchema = v.fallback(
+	v.pipe(v.string(), v.parseJson(), v.array(v.string())),
+	(): Array<string> => [],
+);
+const draftProblemSchema = v.fallback(
+	v.nullable(
+		v.picklist([
+			"create_failed",
+			"no_address",
+			"no_phone",
+			"total_far_off",
+			"unknown_product",
+			"unsure_product",
+		]),
+	),
+	null,
+);
+
 type CapturedDraftRow = {
 	address: string;
 	conversation_id: string;
@@ -100,13 +135,17 @@ type CapturedDraftRow = {
 	customer_name: string;
 	delivery_fee: number | null;
 	draft_key: string;
+	guessed_labels: string | null;
 	has_unmatched_items: number | null;
 	items_json: string;
 	order_number: string | null;
 	payment_sent: number | null;
 	phone: string;
+	pickup: number | null;
+	problem: string | null;
 	quoted_total: number | null;
 	status: string;
+	unknown_labels: string | null;
 };
 
 const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
@@ -118,13 +157,17 @@ const toCapturedDraft = (r: CapturedDraftRow): CapturedDraft => {
 		customerName: r.customer_name,
 		deliveryFee: r.delivery_fee,
 		draftKey: r.draft_key,
+		guessedLabels: v.parse(labelsSchema, r.guessed_labels),
 		hasUnmatchedItems: r.has_unmatched_items === 1,
 		items: parsed.success ? parsed.output : [],
 		orderNumber: r.order_number,
 		paymentSent: r.payment_sent === 1,
 		phone: r.phone,
+		pickup: r.pickup === 1,
+		problem: v.parse(draftProblemSchema, r.problem),
 		quotedTotal: r.quoted_total,
 		status: r.status,
+		unknownLabels: v.parse(labelsSchema, r.unknown_labels),
 	};
 };
 
@@ -167,15 +210,17 @@ const extractPriorCustomerHints = (
 	return { priorSnippets: [] };
 };
 
-const activeDraftItems = (
+// Sold-out and hidden products count too: the admin sells from the shelf, and
+// the store's status is often behind it.
+const draftItems = (
 	items: ExtractedOrder["items"],
 	byId: Map<number, CatalogProduct>,
 ): Array<CapturedDraftItem> =>
 	items.flatMap((item) => {
 		const prod = item.productId === null ? undefined : byId.get(item.productId);
-		return prod?.status === "active"
-			? [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }]
-			: [];
+		return prod === undefined
+			? []
+			: [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }];
 	});
 
 const orderAnchorAt = (order: ExtractedOrder, messages: Array<ChatMessage>) => {
@@ -188,9 +233,8 @@ const orderContact = (order: ExtractedOrder, knownCustomer?: KnownCustomerProfil
 	phone: normalizePhone(order.phone ?? "") || normalizePhone(knownCustomer?.phone ?? ""),
 });
 
-// An order confirmed in the last 72h, with a valid phone, an address and at least
-// one active catalog item. Quotes may be omitted when the admin confirms with a
-// reaction/thumbs-up; catalog pricing + delivery fee fills the COD total.
+// A sale the admin agreed to in the last 72h. Missing details stay empty here;
+// draftProblem decides whether the order can be created without them.
 const draftFromOrder = (
 	order: ExtractedOrder,
 	messages: Array<ChatMessage>,
@@ -201,25 +245,27 @@ const draftFromOrder = (
 	const anchorAt = orderAnchorAt(order, messages);
 	if (
 		order.cancelled ||
-		order.pickup ||
+		order.items.length === 0 ||
 		anchorAt === undefined ||
 		now - Date.parse(anchorAt) > SEVENTY_TWO_HOURS_MS
 	) {
 		return null;
 	}
 	const { address, phone } = orderContact(order, knownCustomer);
-	const items = activeDraftItems(order.items, byId);
-	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
-		return null;
-	}
+	const items = draftItems(order.items, byId);
 	return {
-		address,
+		address: address.length < 6 ? "" : address,
 		deliveryFee: order.deliveryFee,
+		guessedLabels: order.items.filter((i) => i.guessed).map((i) => i.label),
 		hasUnmatchedItems: items.length < order.items.length,
 		items,
-		paymentSent: order.paymentSent,
-		phone,
+		paymentSent: order.paymentSent || order.adminConfirmedPayment,
+		phone: PHONE_RE.test(phone) ? phone : "",
+		pickup: order.pickup,
 		quotedTotal: order.quotedTotal,
+		unknownLabels: order.items
+			.filter((i) => i.productId === null || !byId.has(i.productId))
+			.map((i) => i.label),
 	};
 };
 
@@ -391,6 +437,19 @@ export class OrderBridge extends Agent<Env> {
 			void this
 				.sql`ALTER TABLE captured_drafts ADD COLUMN has_unmatched_items INTEGER NOT NULL DEFAULT 0`;
 		}
+		if (!columns.has("problem")) {
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN problem TEXT`;
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN pickup INTEGER NOT NULL DEFAULT 0`;
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN guessed_labels TEXT`;
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN unknown_labels TEXT`;
+			void this.sql`ALTER TABLE captured_drafts ADD COLUMN alerted_at INTEGER`;
+		}
+		void this.sql`
+			CREATE TABLE IF NOT EXISTS orphan_credits (
+				credit_id INTEGER PRIMARY KEY,
+				amount INTEGER NOT NULL,
+				created_at INTEGER NOT NULL
+			)`;
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS reconciled_payments (
 				evidence_key TEXT PRIMARY KEY,
@@ -610,6 +669,9 @@ export class OrderBridge extends Agent<Env> {
 		if (managedByBot) {
 			await this.retryPendingPaymentReconciles();
 		}
+		await this.alertStuckDrafts().catch((error) => {
+			logError({ error: errorFields(error), event: "error", where: "order_bridge_stuck_alert" });
+		});
 
 		log({
 			changed,
@@ -631,6 +693,77 @@ export class OrderBridge extends Agent<Env> {
 			SELECT * FROM captured_drafts
 			WHERE status = 'pending' AND created_at >= ${cutoff}
 			ORDER BY created_at DESC`.map(toCapturedDraft);
+	}
+
+	// Tells the owner once about a sale that still isn't an order after two hours.
+	// Nobody has to answer: a later chat message or the payment can still create it.
+	private async alertStuckDrafts(): Promise<void> {
+		const now = Date.now();
+		const stuck = this.sql<CapturedDraftRow>`
+			SELECT * FROM captured_drafts
+			WHERE status = 'pending' AND problem IS NOT NULL AND alerted_at IS NULL
+				AND created_at < ${now - STUCK_DRAFT_MS} AND created_at > ${now - FORTY_EIGHT_HOURS_MS}
+			ORDER BY created_at ASC LIMIT ${MAX_STUCK_ALERTS_PER_TICK}`.map(toCapturedDraft);
+		for (const draft of stuck) {
+			const lines = [
+				"🟠 Чатын борлуулалт бүртгэгдээгүй",
+				`👤 ${draft.customerName}${draft.phone ? ` · ${draft.phone}` : ""}`,
+				`📌 ${DRAFT_PROBLEM_LABELS[draft.problem ?? "create_failed"]}`,
+				...draft.items.map((i) => `• ${i.label.slice(0, 70)} ×${i.qty}`),
+				...draft.unknownLabels.map((label) => `• ❓ ${label.slice(0, 70)}`),
+				...(draft.quotedTotal === null ? [] : [`Чатад хэлсэн дүн: ${mnt(draft.quotedTotal)}`]),
+			];
+			const sent = await sendTelegramOpsNote(this.env, lines.join("\n"));
+			if (sent.ok) {
+				void this
+					.sql`UPDATE captured_drafts SET alerted_at = ${now} WHERE draft_key = ${draft.draftKey}`;
+			}
+		}
+	}
+
+	// A bank transfer that names a customer but pays no order, even after their
+	// chat was re-read. Reported once per transfer.
+	async reportOrphanCredit(input: {
+		amount: number;
+		creditId: number;
+		customerName?: string;
+		phones: Array<string>;
+	}): Promise<void> {
+		const [known] = this.sql<{ credit_id: number }>`
+			SELECT credit_id FROM orphan_credits WHERE credit_id = ${input.creditId}`;
+		if (known !== undefined) {
+			return;
+		}
+		void this.sql`
+			INSERT INTO orphan_credits (credit_id, amount, created_at)
+			VALUES (${input.creditId}, ${input.amount}, ${Date.now()})`;
+		const who = [input.customerName, input.phones.join(", ")].filter(Boolean).join(" · ");
+		await sendTelegramOpsNote(
+			this.env,
+			[
+				`💸 ${mnt(input.amount)} орсон, таарах захиалга алга`,
+				`👤 ${who || "Тодорхойгүй"}`,
+				"Захиалга бүртгэгдээгүй эсвэл дүн нь зөрсөн байна.",
+			].join("\n"),
+		);
+	}
+
+	// Today's score for the evening Telegram summary.
+	todayStats(): ChatSaleStats {
+		const since = Date.parse(`${ubClock().date}T00:00:00+08:00`);
+		const [drafts] = this.sql<{ imported: number; waiting: number }>`
+			SELECT COALESCE(SUM(status = 'imported'), 0) AS imported,
+				COALESCE(SUM(status = 'pending'), 0) AS waiting
+			FROM captured_drafts WHERE created_at >= ${since}`;
+		const [credits] = this.sql<{ n: number; total: number }>`
+			SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total
+			FROM orphan_credits WHERE created_at >= ${since}`;
+		return {
+			imported: drafts?.imported ?? 0,
+			orphanCredits: credits?.n ?? 0,
+			orphanTotal: credits?.total ?? 0,
+			waiting: drafts?.waiting ?? 0,
+		};
 	}
 
 	getCapturedDraft(draftKey: string): CapturedDraft | undefined {
@@ -912,8 +1045,8 @@ export class OrderBridge extends Agent<Env> {
 		}
 	}
 
-	// Keeps one pending draft per (chat, phone, quoted total) for orders Mom quoted in
-	// the last day that the DB doesn't already have. Pending drafts the latest read no
+	// Keeps one pending draft per (chat, phone, agreed total) for sales from the
+	// last 72h that the DB doesn't already have. Pending drafts the latest read no
 	// longer supports (cancelled, re-quoted, or since entered in the DB) are superseded.
 	private async saveManualDrafts(
 		conversationId: string,
@@ -921,7 +1054,7 @@ export class OrderBridge extends Agent<Env> {
 		catalog: Array<CatalogProduct>,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
-		bankAmount?: number,
+		creditAmount?: number,
 		knownCustomer?: KnownCustomerProfile,
 	): Promise<Map<ExtractedOrder, string>> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
@@ -931,24 +1064,34 @@ export class OrderBridge extends Agent<Env> {
 		const imported = new Map<ExtractedOrder, string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now, knownCustomer);
-			if (draft === null || (await this.phoneHasRecentOrder(draft.phone, now))) {
+			if (draft === null) {
+				continue;
+			}
+			const bankAmount = draftBankAmount(draft, creditAmount);
+			if (await this.alreadyInStore(draft, now, bankAmount)) {
 				continue;
 			}
 			if (draft.address !== knownCustomer?.address) {
 				await this.syncCustomerAddress(draft.phone, draft.address);
 			}
-			const draftKey = `${conversationId}:${draft.phone}:${draft.quotedTotal ?? draftCatalogTotal(draft)}`;
+			const draftKey = `${conversationId}:${draft.phone}:${draftAgreedTotal(draft)}`;
 			const itemsJson = JSON.stringify(draft.items);
 			const paymentSentInt = draft.paymentSent ? 1 : 0;
 			const unmatchedInt = draft.hasUnmatchedItems ? 1 : 0;
+			const pickupInt = draft.pickup ? 1 : 0;
+			const problem = draftProblem(draft, bankAmount) ?? null;
+			const guessedJson = JSON.stringify(draft.guessedLabels);
+			const unknownJson = JSON.stringify(draft.unknownLabels);
 			keep.add(draftKey);
 			void this.sql`
 				INSERT INTO captured_drafts (
 					draft_key, conversation_id, customer_name, phone, address, items_json,
-					quoted_total, delivery_fee, payment_sent, has_unmatched_items, status, created_at
+					quoted_total, delivery_fee, payment_sent, has_unmatched_items, pickup, problem,
+					guessed_labels, unknown_labels, status, created_at
 				) VALUES (
 					${draftKey}, ${conversationId}, ${customerName}, ${draft.phone}, ${draft.address},
-					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, ${unmatchedInt}, 'pending', ${now}
+					${itemsJson}, ${draft.quotedTotal}, ${draft.deliveryFee}, ${paymentSentInt}, ${unmatchedInt},
+					${pickupInt}, ${problem}, ${guessedJson}, ${unknownJson}, 'pending', ${now}
 				)
 				ON CONFLICT (draft_key) DO UPDATE SET
 					customer_name = ${customerName},
@@ -957,6 +1100,10 @@ export class OrderBridge extends Agent<Env> {
 					delivery_fee = ${draft.deliveryFee},
 					payment_sent = ${paymentSentInt},
 					has_unmatched_items = ${unmatchedInt},
+					pickup = ${pickupInt},
+					problem = ${problem},
+					guessed_labels = ${guessedJson},
+					unknown_labels = ${unknownJson},
 					status = 'pending'
 				WHERE status IN ('pending', 'superseded')`;
 			const orderNumber = await this.autoImport(draftKey, bankAmount);
@@ -980,60 +1127,75 @@ export class OrderBridge extends Agent<Env> {
 	// admin dashboard to send to TU Delivery). If a matching Khan Bank credit
 	// already arrived, addOrder retroactively confirms payment on creation;
 	// otherwise the order stays pending until the bank SMS arrives. Drafts with
-	// unmatched/inactive items or quote mismatches still wait in /courier.
+	// a problem wait for the chat to settle it, and show in /courier meanwhile.
 	private async autoImport(draftKey: string, bankAmount?: number): Promise<string | undefined> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
 			return undefined;
 		}
-		const catalogTotal = draftCatalogTotal(draft);
 		const fields = {
-			catalog_total: catalogTotal,
+			agreed_total: draftAgreedTotal(draft, bankAmount),
 			conversation: draft.conversationId,
 			event: "bridge_draft" as const,
 			quoted_total: draft.quotedTotal,
 		};
-		if (!draftAutoImportable(draft, bankAmount)) {
-			log({ ...fields, outcome: draft.hasUnmatchedItems ? "unmatched_items" : "total_mismatch" });
+		const problem = draftProblem(draft, bankAmount);
+		if (problem !== undefined) {
+			log({ ...fields, outcome: problem });
 			return undefined;
 		}
 		if (this.claimCapturedDraft(draftKey) === undefined) {
 			return undefined;
 		}
 		try {
-			const orderNumber = await createDraftOrder(this.env, draft, "auto");
+			const orderNumber = await createDraftOrder(this.env, draft, "auto", bankAmount);
 			this.markCapturedDraft(draftKey, "imported", orderNumber);
 			log({ ...fields, order_number: orderNumber, outcome: "auto_imported" });
 			return orderNumber;
 		} catch (error) {
 			this.markCapturedDraft(draftKey, "pending");
+			void this
+				.sql`UPDATE captured_drafts SET problem = 'create_failed' WHERE draft_key = ${draftKey}`;
 			logError({ ...fields, error: errorFields(error), outcome: "error" });
 			return undefined;
 		}
 	}
 
-	// A bot order or an earlier import for this phone in the last 3 days means the
-	// chat's order is already in the DB.
-	private async phoneHasRecentOrder(phone: string, now: number): Promise<boolean> {
+	// Whether the store already has this sale from the last 3 days: same phone, and
+	// a shared product or the same total. A different order by the same customer is
+	// a new sale. A sale with no known product can't be told apart, so any order counts.
+	private async alreadyInStore(
+		draft: Pick<CapturedDraft, "deliveryFee" | "items" | "phone" | "pickup" | "quotedTotal">,
+		now: number,
+		bankAmount?: number,
+	): Promise<boolean> {
 		const client = botClient(this.env);
-		if (client === undefined) {
+		if (client === undefined || draft.phone === "") {
 			return false;
 		}
+		const productIds = new Set(draft.items.map((i) => i.productId));
+		const total = draftAgreedTotal(draft, bankAmount);
 		const existing = await client.order.getPaginatedOrders
 			.query(
 				{
 					createdAfter: new Date(now - SEVENTY_TWO_HOURS_MS),
 					includeAllStatuses: true,
 					page: 1,
-					pageSize: 5,
-					searchTerm: phone,
+					pageSize: 10,
+					searchTerm: draft.phone,
 				},
 				{ signal: withTimeout() },
 			)
 			.catch(() => undefined);
 		return (
-			existing?.orders.some((o) => String(o.customerPhone) === phone && o.status !== "cancelled") ??
-			false
+			existing?.orders.some(
+				(o) =>
+					String(o.customerPhone) === draft.phone &&
+					o.status !== "cancelled" &&
+					(productIds.size === 0 ||
+						amountMatchesOrder(total, o.total) ||
+						o.products.some((p) => productIds.has(p.productId))),
+			) ?? false
 		);
 	}
 

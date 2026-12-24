@@ -1,4 +1,4 @@
-import { draftCatalogTotal, draftMatchesQuote } from "./bridge/drafts";
+import { DRAFT_PROBLEM_LABELS, draftCatalogTotal, draftMatchesQuote } from "./bridge/drafts";
 import type { CapturedDraft } from "./bridge/shadow";
 import { cardTitle, mnt } from "./copy";
 import type { DispatchableOrder } from "./ops";
@@ -134,12 +134,19 @@ const renderDraftCard = (draft: CapturedDraft): string => {
 		draft.quotedTotal !== null && !draftMatchesQuote(draft)
 			? `<span class="badge warn">Каталог ${esc(mnt(catalogTotal))}</span>`
 			: "";
+	const problemHtml =
+		draft.problem === null
+			? ""
+			: `<span class="badge warn">${esc(DRAFT_PROBLEM_LABELS[draft.problem])}</span>`;
+	const unknownHtml = draft.unknownLabels
+		.map((label) => `<div class="item-line"><span>❓ ${esc(cardTitle(label))}</span></div>`)
+		.join("");
 	return `<article class="card" data-card="${esc(draft.draftKey)}">
 		<div class="card-head">
 			<div class="order-id">${esc(draft.customerName)}</div>
-			<div class="badges"><span class="badge info">Гар захиалга</span>${paidHtml}${mismatchHtml}</div>
+			<div class="badges"><span class="badge info">Гар захиалга</span>${paidHtml}${mismatchHtml}${problemHtml}</div>
 		</div>
-		<div class="items">${itemsHtml}</div>
+		<div class="items">${itemsHtml}${unknownHtml}</div>
 		<div class="total mono">${esc(draft.phone)}${quoteHtml}</div>
 		<div class="addr">${esc(draft.address)}</div>
 		<div class="actions">

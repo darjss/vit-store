@@ -728,7 +728,10 @@ export class Ingress extends Agent<Env> {
 		const handoffs = this.sql<ActiveHandoffRow>`
 			SELECT thread_id, customer_name, reason, summary, at FROM active_handoffs
 			ORDER BY at ASC`;
+		const orderBridge = await getAgentByName(this.env.OrderBridge, "default");
+		const bridge = await orderBridge.todayStats().catch(() => undefined);
 		return formatDailySummary({
+			bridge,
 			handoffs,
 			now,
 			orders,

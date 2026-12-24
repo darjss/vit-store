@@ -3,6 +3,8 @@
 // parse_json(body) can filter either. Failures go through console.error so
 // severity_text lands as `error`; everything else is console.log.
 
+import type { DraftProblem } from "./bridge/drafts";
+
 export const errorFields = (cause: unknown): { message: string; name: string } =>
 	cause instanceof Error
 		? { message: cause.message, name: cause.name }
@@ -97,12 +99,12 @@ export type LogEvent =
 			thread?: string;
 	  }
 	| {
-			catalog_total: number;
+			agreed_total: number;
 			conversation: string;
 			error?: { message: string; name: string };
 			event: "bridge_draft";
 			order_number?: string;
-			outcome: "already_paid" | "auto_imported" | "error" | "total_mismatch" | "unmatched_items";
+			outcome: DraftProblem | "auto_imported" | "error";
 			quoted_total: number | null;
 	  }
 	| {

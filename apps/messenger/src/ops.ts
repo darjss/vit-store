@@ -13,6 +13,7 @@ export type DispatchableOrder = {
 	address: string;
 	createdAt: Date | string;
 	customerPhone: string;
+	deliveryProvider?: string;
 	id: number;
 	notes: string | null;
 	orderNumber: string;
@@ -37,6 +38,13 @@ export type ActiveHandoffRow = {
 	reason: string;
 	summary: string;
 	thread_id: string;
+};
+
+export type ChatSaleStats = {
+	imported: number;
+	orphanCredits: number;
+	orphanTotal: number;
+	waiting: number;
 };
 
 export const ubClock = (now = Date.now()) => {
@@ -113,6 +121,7 @@ export const fetchTodayOrders = async (env: Env): Promise<Array<DispatchableOrde
 	);
 
 export const formatDailySummary = (input: {
+	bridge?: ChatSaleStats;
 	handoffs: Array<ActiveHandoffRow>;
 	now?: number;
 	orders: Array<DispatchableOrder>;
@@ -128,8 +137,15 @@ export const formatDailySummary = (input: {
 		`📊 Өнөөдрийн тайлан (${clock.mmdd} · ${clock.time})`,
 		`• Нийт: ${input.orders.length} захиалга · ${mnt(totalValue)}`,
 		`• Төлөгдсөн: ${paidOrders.length} (${mnt(paidValue)}) · Хүргэлт дээр: ${codCount} (${mnt(codValue)})`,
-		"",
 	];
+	if (input.bridge !== undefined) {
+		const { imported, orphanCredits, orphanTotal, waiting } = input.bridge;
+		lines.push(
+			`• Гар чатаас: ${imported} автоматаар бүртгэгдсэн · ${waiting} бүртгэгдээгүй`,
+			`• Захиалгагүй орсон мөнгө: ${orphanCredits} (${mnt(orphanTotal)})`,
+		);
+	}
+	lines.push("");
 	if (input.handoffs.length === 0) {
 		lines.push("✅ Ээжийн хариу хүлээж байгаа хүн алга.");
 	} else {

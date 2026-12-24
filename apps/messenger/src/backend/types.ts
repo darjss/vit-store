@@ -65,6 +65,8 @@ export type BackendOrderLineInput = {
 export type BackendPlaceOrderInput = {
 	address: string;
 	addressZoneId?: number;
+	// Total the admin agreed in chat. Legacy only: records the sale without a stock check.
+	agreedTotal?: number;
 	deliveryFee?: number;
 	expectedTotal?: number;
 	fulfillment?: "courier" | "in_store" | "pickup";
