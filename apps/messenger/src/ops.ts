@@ -26,6 +26,7 @@ export type DispatchableOrder = {
 		productId: number;
 		quantity: number;
 	}>;
+	source?: string | null;
 	status: string;
 	total: number;
 };
