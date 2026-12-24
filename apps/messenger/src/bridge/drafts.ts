@@ -29,11 +29,11 @@ export const draftMatchesAmount = (draft: Pick<CapturedDraft, "items">, amount: 
 	);
 
 // Auto-import into Postgres as an unpaid COD order (ready for Admin -> Send to TU)
-// whenever every extracted item matched an active catalog product and either:
+// whenever every extracted item matched a catalog product that isn't a draft and either:
 // (a) no total was typed (e.g. thumbs-up confirmation),
 // (b) the quoted total matches catalog + accepted delivery fee, or
 // (c) a verified bank credit matches catalog + accepted delivery fee.
-// Orders with unmatched/inactive items or quote mismatches still park in /courier
+// Orders with unmatched/draft items or quote mismatches still park in /courier
 // so missing items aren't shipped blindly.
 export const draftAutoImportable = (
 	draft: Pick<CapturedDraft, "hasUnmatchedItems" | "items" | "quotedTotal">,

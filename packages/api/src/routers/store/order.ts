@@ -60,7 +60,7 @@ function normalizeCartProducts(products: Array<{ productId: number; quantity: nu
 async function prepareOrderCheckout(
 	ctx: Context,
 	normalizedProducts: Array<CartLine>,
-	isMessengerOrder: boolean,
+	source: OrderSource,
 	expectedTotal?: number,
 ) {
 	if (normalizedProducts.length === 0) {
@@ -90,7 +90,7 @@ async function prepareOrderCheckout(
 	);
 	for (const item of normalizedProducts) {
 		const product = productById.get(item.productId);
-		if (!product || product.status !== "active" || product.stock < item.quantity) {
+		if (!canOrder(product, item.quantity, source)) {
 			throw new TRPCError({
 				code: "BAD_REQUEST",
 				message: `${product?.name ?? "Бараа"} үлдэгдэл хүрэлцэхгүй байна.`,
@@ -100,12 +100,25 @@ async function prepareOrderCheckout(
 	const productsTotal = normalizedProducts.reduce((acc, item) => {
 		return acc + (productById.get(item.productId)?.price ?? 0) * item.quantity;
 	}, 0);
-	const total = productsTotal + (isMessengerOrder ? messengerDeliveryFee : deliveryFee);
+	const total = productsTotal + (source === "web" ? deliveryFee : messengerDeliveryFee);
 	if (expectedTotal !== undefined && expectedTotal !== total) {
 		throw new TRPCError({ code: "CONFLICT", message: "checkout_total_changed" });
 	}
 	return { productById, total };
 }
+
+// The admin has the bottle in hand when closing a sale in chat, so a wrong stock
+// number must not block it. Everyone else can only buy what is in stock.
+const canOrder = (
+	product: CheckoutProduct | undefined,
+	quantity: number,
+	source: OrderSource,
+): boolean => {
+	if (!product || product.status === "draft") {
+		return false;
+	}
+	return source === "admin" || (product.status === "active" && product.stock >= quantity);
+};
 
 type CheckoutTx = Parameters<Parameters<Context["db"]["transaction"]>[0]>[0];
 
@@ -449,18 +462,18 @@ export const order = router({
 		try {
 			const normalizedProducts = normalizeCartProducts(input.products);
 			const botAuthed = await isAuthenticatedBot(ctx);
+			// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
+			const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
 			const { productById, total } = await prepareOrderCheckout(
 				ctx,
 				normalizedProducts,
-				botAuthed,
+				source,
 				input.expectedTotal,
 			);
 			const orderNumber = generateOrderNumber();
 			const paymentNumberGenerated = generatePaymentNumber();
 			const customerPhone = Number(input.phoneNumber);
 			const submittedFingerprint = cartFingerprint(normalizedProducts);
-			// The bot's own orders are "messenger"; hand-closed orders it imports are "admin".
-			const source: OrderSource = botAuthed ? (input.source ?? "messenger") : "web";
 			const payAfterDelivery = botAuthed && input.payAfterDelivery === true;
 			const provider: "qpay" | "transfer" =
 				botAuthed && input.paymentProvider === "transfer" ? "transfer" : "qpay";

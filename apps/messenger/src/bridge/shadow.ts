@@ -167,13 +167,14 @@ const extractPriorCustomerHints = (
 	return { priorSnippets: [] };
 };
 
-const activeDraftItems = (
+// Out-of-stock products count: the admin already agreed to the sale.
+const sellableDraftItems = (
 	items: ExtractedOrder["items"],
 	byId: Map<number, CatalogProduct>,
 ): Array<CapturedDraftItem> =>
 	items.flatMap((item) => {
 		const prod = item.productId === null ? undefined : byId.get(item.productId);
-		return prod?.status === "active"
+		return prod !== undefined && prod.status !== "draft"
 			? [{ label: prod.name, price: prod.price, productId: prod.id, qty: Math.max(1, item.qty) }]
 			: [];
 	});
@@ -189,7 +190,7 @@ const orderContact = (order: ExtractedOrder, knownCustomer?: KnownCustomerProfil
 });
 
 // An order confirmed in the last 72h, with a valid phone, an address and at least
-// one active catalog item. Quotes may be omitted when the admin confirms with a
+// one catalog item that isn't a draft. Quotes may be omitted when the admin confirms with a
 // reaction/thumbs-up; catalog pricing + delivery fee fills the COD total.
 const draftFromOrder = (
 	order: ExtractedOrder,
@@ -208,7 +209,7 @@ const draftFromOrder = (
 		return null;
 	}
 	const { address, phone } = orderContact(order, knownCustomer);
-	const items = activeDraftItems(order.items, byId);
+	const items = sellableDraftItems(order.items, byId);
 	if (!PHONE_RE.test(phone) || address.length < 6 || items.length === 0) {
 		return null;
 	}
@@ -980,7 +981,7 @@ export class OrderBridge extends Agent<Env> {
 	// admin dashboard to send to TU Delivery). If a matching Khan Bank credit
 	// already arrived, addOrder retroactively confirms payment on creation;
 	// otherwise the order stays pending until the bank SMS arrives. Drafts with
-	// unmatched/inactive items or quote mismatches still wait in /courier.
+	// unmatched/draft items or quote mismatches still wait in /courier.
 	private async autoImport(draftKey: string, bankAmount?: number): Promise<string | undefined> {
 		const draft = this.getCapturedDraft(draftKey);
 		if (draft?.status !== "pending") {
