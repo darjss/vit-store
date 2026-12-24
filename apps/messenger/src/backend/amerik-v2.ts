@@ -1,4 +1,4 @@
-import { deliveryFee as defaultDeliveryFee } from "@vit/shared/constants";
+import { messengerDeliveryFee as defaultDeliveryFee } from "@vit/shared/constants";
 import type { Env } from "../env";
 import type { DispatchableOrder } from "../ops";
 import { AmerikRpcError, createEffectRpcTransport, type EffectRpcTransport } from "./effect-rpc";

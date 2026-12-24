@@ -1,4 +1,4 @@
-import { deliveryFee } from "@vit/shared/constants";
+import { messengerDeliveryFee as deliveryFee } from "@vit/shared/constants";
 import { mnt } from "./copy";
 
 const FEE = mnt(deliveryFee);

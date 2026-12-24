@@ -1,5 +1,5 @@
 import { valibotSchema } from "@ai-sdk/valibot";
-import { deliveryFee } from "@vit/shared/constants";
+import { messengerDeliveryFee as deliveryFee } from "@vit/shared/constants";
 import { tool } from "ai";
 import * as v from "valibot";
 

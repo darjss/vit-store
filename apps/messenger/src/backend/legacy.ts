@@ -1,4 +1,4 @@
-import { bankTransfer, deliveryFee } from "@vit/shared/constants";
+import { bankTransfer, messengerDeliveryFee as deliveryFee } from "@vit/shared/constants";
 import type { Env } from "../env";
 import type { DispatchableOrder } from "../ops";
 import { botClient, storeClient, withTimeout } from "../store";

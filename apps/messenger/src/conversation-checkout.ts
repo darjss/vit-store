@@ -1,5 +1,5 @@
 import { isOutOfUbZuslanAddress, orderStatusLabels, type ZoneResolutionWire } from "@vit/shared";
-import { bankTransfer, deliveryFee } from "@vit/shared/constants";
+import { bankTransfer, messengerDeliveryFee as deliveryFee } from "@vit/shared/constants";
 import { getAgentByName } from "agents";
 import type { Admin } from "./admin/admin";
 import {
