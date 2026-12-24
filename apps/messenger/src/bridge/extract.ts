@@ -96,7 +96,7 @@ Fields:
   - label: the product as written or shown. qty: count. unitPrice: the admin's price for one unit in ₮, or null.
 - quotedTotal: the admin's final full order total in ₮ (never replace it with a partial payment, deposit, or remaining-balance amount). Admins write thousands, so "120+5=125" is 125000 and deliveryFee is 5000. Other forms: "13*70=910+5", StorePay "+11%=111", a bare "240k", or the customer's own sum the admin confirms. null if no total was ever stated.
 - quotedAtMsg: the message number where the admin stated quotedTotal (the last one if restated), or null when quotedTotal is null.
-- deliveryFee: the delivery fee in the quote in ₮, or null.
+- deliveryFee: the delivery fee in the quote in ₮, 0 when the admin said delivery is free or already included, or null when delivery was not mentioned.
 - phone: the delivery phone, digits only (first phone if the customer gave two).
 - address: the delivery address, shortened to one line, as written. Leave null when pickup is true, even if a saved address is on file.
 - pickup: true if the customer picks it up.

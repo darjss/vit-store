@@ -122,7 +122,10 @@ const buildOrderViews = async (env: Env) => {
 	const deliveries: Array<CourierOrderView> = todayOrders
 		.filter(
 			(o) =>
-				o.status !== "cancelled" && o.status !== "refunded" && !isCountrysideAddress(o.address),
+				o.status !== "cancelled" &&
+				o.status !== "refunded" &&
+				o.deliveryProvider !== "pick-up" &&
+				!isCountrysideAddress(o.address),
 		)
 		.map((order) => ({
 			mark: markByOrder.get(order.orderNumber),

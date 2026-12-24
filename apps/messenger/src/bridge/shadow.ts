@@ -14,6 +14,7 @@ import {
 	createDraftOrder,
 	DRAFT_PROBLEM_LABELS,
 	draftAgreedTotal,
+	draftBankAmount,
 	type DraftProblem,
 	draftProblem,
 } from "./drafts";
@@ -1053,7 +1054,7 @@ export class OrderBridge extends Agent<Env> {
 		catalog: Array<CatalogProduct>,
 		messages: Array<ChatMessage>,
 		orders: Array<ExtractedOrder>,
-		bankAmount?: number,
+		creditAmount?: number,
 		knownCustomer?: KnownCustomerProfile,
 	): Promise<Map<ExtractedOrder, string>> {
 		const byId = new Map(catalog.map((p) => [p.id, p]));
@@ -1063,7 +1064,11 @@ export class OrderBridge extends Agent<Env> {
 		const imported = new Map<ExtractedOrder, string>();
 		for (const order of orders) {
 			const draft = draftFromOrder(order, messages, byId, now, knownCustomer);
-			if (draft === null || (await this.alreadyInStore(draft, now, bankAmount))) {
+			if (draft === null) {
+				continue;
+			}
+			const bankAmount = draftBankAmount(draft, creditAmount);
+			if (await this.alreadyInStore(draft, now, bankAmount)) {
 				continue;
 			}
 			if (draft.address !== knownCustomer?.address) {
@@ -1160,7 +1165,7 @@ export class OrderBridge extends Agent<Env> {
 	// a shared product or the same total. A different order by the same customer is
 	// a new sale. A sale with no known product can't be told apart, so any order counts.
 	private async alreadyInStore(
-		draft: Pick<CapturedDraft, "items" | "phone" | "pickup" | "quotedTotal">,
+		draft: Pick<CapturedDraft, "deliveryFee" | "items" | "phone" | "pickup" | "quotedTotal">,
 		now: number,
 		bankAmount?: number,
 	): Promise<boolean> {

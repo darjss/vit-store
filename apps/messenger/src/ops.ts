@@ -13,6 +13,7 @@ export type DispatchableOrder = {
 	address: string;
 	createdAt: Date | string;
 	customerPhone: string;
+	deliveryProvider?: string;
 	id: number;
 	notes: string | null;
 	orderNumber: string;

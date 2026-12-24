@@ -29,11 +29,24 @@ const draftMatchesAmount = (draft: Pick<CapturedDraft, "items">, amount: number)
 		(fee) => Math.abs(draftSubtotal(draft) + fee - amount) <= PAYMENT_AMOUNT_TOLERANCE,
 	);
 
-type PricedDraft = Pick<CapturedDraft, "items" | "pickup" | "quotedTotal">;
+type PricedDraft = Pick<CapturedDraft, "deliveryFee" | "items" | "pickup" | "quotedTotal">;
+
+// The bank credit when it pays this sale, by its quote or its catalog total. A
+// deposit, or money for another sale in the same chat, says nothing about it.
+export const draftBankAmount = (
+	draft: Pick<CapturedDraft, "items" | "quotedTotal">,
+	bankAmount: number | undefined,
+): number | undefined =>
+	bankAmount !== undefined &&
+	((draft.quotedTotal !== null &&
+		Math.abs(draft.quotedTotal - bankAmount) <= PAYMENT_AMOUNT_TOLERANCE) ||
+		draftMatchesAmount(draft, bankAmount))
+		? bankAmount
+		: undefined;
 
 // What the customer owes. The admin's own total wins over the catalog, because
 // she sells at Facebook prices and adds the StorePay fee herself. Before she
-// states a full total, a quote equal to the bare product price gets the usual
+// mentions delivery, a quote equal to the bare product price gets the usual
 // chat delivery fee, which keeps later payments within the bank tolerance.
 export const draftAgreedTotal = (draft: PricedDraft, bankAmount?: number): number => {
 	const subtotal = draftSubtotal(draft);
@@ -47,7 +60,7 @@ export const draftAgreedTotal = (draft: PricedDraft, bankAmount?: number): numbe
 	) {
 		return bankAmount;
 	}
-	return draft.quotedTotal === subtotal && !draft.pickup
+	return draft.quotedTotal === subtotal && draft.deliveryFee === null && !draft.pickup
 		? subtotal + ACCEPTED_DELIVERY_FEES[0]
 		: draft.quotedTotal;
 };
@@ -75,6 +88,7 @@ export const draftProblem = (
 	draft: Pick<
 		CapturedDraft,
 		| "address"
+		| "deliveryFee"
 		| "guessedLabels"
 		| "hasUnmatchedItems"
 		| "items"
