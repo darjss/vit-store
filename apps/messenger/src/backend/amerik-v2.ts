@@ -199,6 +199,7 @@ const mapV2OrderToDispatchable = (order: V2OrderSummary): DispatchableOrder => (
 		productId: line.productId,
 		quantity: line.quantity,
 	})),
+	source: order.source,
 	status: mapOrderStatusToLegacy(order.status),
 	total: order.total,
 });

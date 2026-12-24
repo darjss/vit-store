@@ -53,6 +53,9 @@ const parseThreadParts = (
 	return accountId && conversationId ? { accountId, conversationId } : null;
 };
 
+const referralAdId = (event: ZernioMessageEvent): string | null =>
+	event.metadata?.referral?.ad_id?.trim() || null;
+
 // Chat SDK Message -> plain serializable item for the Conversation DO. `raw`
 // is the Zernio message object with the envelope's top-level `metadata` merged
 // in by the adapter, so taps (postbackPayload) and platformMessageId survive.
@@ -127,6 +130,9 @@ export class Ingress extends Agent<Env> {
 		if (!threadCols.has("platform_conversation_id")) {
 			void this.sql`ALTER TABLE threads ADD COLUMN platform_conversation_id TEXT`;
 		}
+		if (!threadCols.has("ad_id")) {
+			void this.sql`ALTER TABLE threads ADD COLUMN ad_id TEXT`;
+		}
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS phone_threads (
 				phone TEXT PRIMARY KEY,
@@ -165,6 +171,14 @@ export class Ingress extends Agent<Env> {
 				phone TEXT,
 				created_at INTEGER NOT NULL
 			)`;
+		const orderThreadCols = new Set(
+			this.sql<{ name: string }>`SELECT name FROM pragma_table_info('order_threads')`.map(
+				(c) => c.name,
+			),
+		);
+		if (!orderThreadCols.has("ad_id")) {
+			void this.sql`ALTER TABLE order_threads ADD COLUMN ad_id TEXT`;
+		}
 		void this.sql`
 			CREATE TABLE IF NOT EXISTS courier_marks (
 				order_number TEXT PRIMARY KEY,
@@ -224,13 +238,15 @@ export class Ingress extends Agent<Env> {
 		const customerName =
 			event.conversation.participantName?.trim() || event.message.sender?.name?.trim() || null;
 		const platformConversationId = event.conversation.platformConversationId?.trim() || null;
+		const adId = referralAdId(event);
 		const conversationId = event.message.conversationId ?? event.conversation.id;
 		const now = Date.now();
 		void this.sql`
-			INSERT INTO threads (thread_id, last_at, customer_name, platform_conversation_id)
-			VALUES (${threadId}, ${now}, ${customerName}, ${platformConversationId})
+			INSERT INTO threads (thread_id, last_at, customer_name, platform_conversation_id, ad_id)
+			VALUES (${threadId}, ${now}, ${customerName}, ${platformConversationId}, ${adId})
 			ON CONFLICT (thread_id) DO UPDATE SET
 				last_at = ${now},
+				ad_id = COALESCE(${adId}, threads.ad_id),
 				customer_name = COALESCE(${customerName}, threads.customer_name),
 				platform_conversation_id = COALESCE(${platformConversationId}, threads.platform_conversation_id)`;
 		const phoneCount = this.indexMessagePhones({
@@ -569,12 +585,19 @@ export class Ingress extends Agent<Env> {
 		return { seeded };
 	}
 
-	recordOrderThread(input: { orderNumber: string; phone?: string; threadId: string }): void {
+	recordOrderThread(input: {
+		adId?: string;
+		orderNumber: string;
+		phone?: string;
+		threadId: string;
+	}): void {
 		const now = Date.now();
+		const adId = this.threadAdId(input.threadId) ?? input.adId ?? null;
 		void this.sql`
-			INSERT INTO order_threads (order_number, thread_id, phone, created_at)
-			VALUES (${input.orderNumber}, ${input.threadId}, ${input.phone ?? null}, ${now})
+			INSERT INTO order_threads (order_number, thread_id, phone, created_at, ad_id)
+			VALUES (${input.orderNumber}, ${input.threadId}, ${input.phone ?? null}, ${now}, ${adId})
 			ON CONFLICT (order_number) DO UPDATE SET
+				ad_id = COALESCE(order_threads.ad_id, excluded.ad_id),
 				thread_id = excluded.thread_id,
 				phone = COALESCE(excluded.phone, order_threads.phone)`;
 		if (input.phone) {
@@ -721,6 +744,13 @@ export class Ingress extends Agent<Env> {
 		if (sent?.ok) {
 			this.setOpsMeta("last_digest_slot", slot);
 		}
+	}
+
+	private threadAdId(threadId: string): string | undefined {
+		return (
+			this.sql<{ ad_id: string | null }>`
+				SELECT ad_id FROM threads WHERE thread_id = ${threadId}`[0]?.ad_id ?? undefined
+		);
 	}
 
 	private threadCustomerName(threadId: string): string | undefined {

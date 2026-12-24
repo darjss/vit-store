@@ -174,9 +174,10 @@ export class Conversation extends Agent<Env> {
 				if (!threadId) {
 					return;
 				}
+				const adId = this.store.getMeta("ad_id");
 				this.ctx.waitUntil(
 					getAgentByName(this.env.Ingress, "default")
-						.then((ingress) => ingress.recordOrderThread({ orderNumber, phone, threadId }))
+						.then((ingress) => ingress.recordOrderThread({ adId, orderNumber, phone, threadId }))
 						.catch(() => {}),
 				);
 			},

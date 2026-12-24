@@ -4,6 +4,7 @@ import {
 	paymentProvider,
 	paymentStatus,
 } from "@vit/shared/constants";
+import type { orderSource } from "@vit/shared/constants";
 import type { timeRangeType } from "@vit/shared/schema";
 import type {
 	OrderDeliveryProviderType,
@@ -169,6 +170,7 @@ interface OrderResult {
 		provider: PaymentProviderType;
 		status: PaymentStatusType;
 	}>;
+	source: (typeof orderSource)[number] | null;
 	status: OrderStatusType;
 	total: number;
 	updatedAt: Date | null;
@@ -224,6 +226,7 @@ export const projectOrderResults = (results: Array<OrderResult>) => {
 				productId: orderDetail.product.id,
 				quantity: orderDetail.quantity,
 			})),
+			source: result.source,
 			status: result.status,
 			total: result.total,
 			updatedAt: result.updatedAt,
