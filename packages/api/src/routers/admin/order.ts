@@ -171,12 +171,15 @@ async function applyOrderUpdateStockAndSalesTx(
 	},
 ): Promise<Array<StockTransition>> {
 	const stockTransitions: Array<StockTransition> = [];
+	// Marking an order paid records a sale that already happened, so a wrong
+	// stock number can't refuse it. Adding items to a paid order still checks stock.
+	const guardStock = params.plan.action !== "deduct_all";
 	const applyStockChange = async (productId: number, delta: number) => {
 		const transition = await applyStockTransition(tx, {
 			delta,
 			productId,
-			requireActive: delta < 0,
-			requireNonNegative: delta < 0,
+			requireActive: guardStock && delta < 0,
+			requireNonNegative: guardStock && delta < 0,
 		});
 		if (!transition) {
 			throw new Error(`Unable to apply stock transition for product ${productId}`);

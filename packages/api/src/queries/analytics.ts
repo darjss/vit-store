@@ -1,5 +1,5 @@
 import type { timeRangeType } from "@vit/shared/schema";
-import { and, desc, eq, gte, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, notInArray, sql } from "drizzle-orm";
 import { db } from "~/db/client";
 import {
 	BrandsTable,
@@ -115,7 +115,7 @@ async function getInventoryStatus() {
 			name: ProductsTable.name,
 			productId: ProductsTable.id,
 			status: sql<string>`CASE
-				WHEN ${ProductsTable.stock} = 0 THEN 'Out of Stock'
+				WHEN ${ProductsTable.stock} <= 0 THEN 'Out of Stock'
 				WHEN ${ProductsTable.stock} < 10 THEN 'Low Stock'
 				ELSE 'In Stock'
 			END`,
@@ -133,7 +133,7 @@ async function getLowInventoryProducts() {
 				price: ProductsTable.price,
 				productId: ProductsTable.id,
 				status: sql<string>`CASE
-				WHEN ${ProductsTable.stock} = 0 THEN 'Out of Stock'
+				WHEN ${ProductsTable.stock} <= 0 THEN 'Out of Stock'
 				WHEN ${ProductsTable.stock} < 10 THEN 'Low Stock'
 				ELSE 'In Stock'
 			END`,
@@ -147,7 +147,7 @@ async function getLowInventoryProducts() {
 					eq(ProductImagesTable.isPrimary, true),
 				),
 			)
-			.where(or(eq(ProductsTable.stock, 0), lt(ProductsTable.stock, 10)))
+			.where(lt(ProductsTable.stock, 10))
 			.orderBy(ProductsTable.stock);
 		return result;
 	} catch (error) {

@@ -22,7 +22,7 @@ function createRestockLogger() {
 }
 
 export function shouldDispatchRestock(input: { newStock: number; previousStock: number }): boolean {
-	return input.previousStock === 0 && input.newStock > 0;
+	return input.previousStock <= 0 && input.newStock > 0;
 }
 
 function retryAt(attemptCount: number): Date {
