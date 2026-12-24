@@ -1,3 +1,4 @@
+import { deliveryFee as defaultDeliveryFee } from "@vit/shared/constants";
 import type { Env } from "../env";
 import type { DispatchableOrder } from "../ops";
 import { AmerikRpcError, createEffectRpcTransport, type EffectRpcTransport } from "./effect-rpc";
@@ -308,7 +309,7 @@ export class AmerikV2Backend implements StoreBackend {
 		opts?: BackendCallOptions,
 	): Promise<BackendPlaceOrderResult> {
 		const config = input.deliveryFee === undefined ? await this.getStoreConfig(opts) : undefined;
-		const deliveryFee = input.deliveryFee ?? config?.deliveryFee ?? 7000;
+		const deliveryFee = input.deliveryFee ?? config?.deliveryFee ?? defaultDeliveryFee;
 		const terms = input.terms ?? "cod";
 		const fulfillment = input.fulfillment ?? "courier";
 		const source = input.source ?? "messenger_bot";

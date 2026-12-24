@@ -118,9 +118,9 @@ export const productColors = [
 ];
 
 // Flat delivery fee added to every order (storefront cart, the order API total,
-// and the Messenger order summary). 7,000₮ going forward; the zone is recorded
+// and the Messenger order summary). The zone is recorded
 // for routing but does not change the fee.
-export const deliveryFee = 7000;
+export const deliveryFee = 5000;
 
 // The one bank-transfer destination shown to customers on the storefront and in
 // Messenger. The transfer reference (Utga) is the customer's own phone number.
@@ -133,9 +133,10 @@ export const bankTransfer = {
 } as const;
 
 // How far a transferred amount may sit from the payment amount and still count
-// as paying it. Covers the 5,000₮ vs 7,000₮ delivery fee the admin sometimes
-// quotes, while rejecting partial deposits.
-export const PAYMENT_AMOUNT_TOLERANCE = 5000;
+// as paying it. Covers the old 7,000₮ delivery fee on orders made before
+// it became 5,000₮. Stays below the fee itself, so paying
+// only for the products doesn't count as paid.
+export const PAYMENT_AMOUNT_TOLERANCE = 2000;
 
 export const productTagSuggestions = [
 	"витамин",

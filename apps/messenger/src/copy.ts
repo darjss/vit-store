@@ -22,6 +22,8 @@ export const ALREADY_PAID = "Төлбөр орсон байна";
 export const HANDOFF = "Шалгаад хэлье";
 export const STOREPAY_LINK =
 	"StorePay-ээр авах бол +11% нэмэгдээд https://zary.mn/stores/54723 линкээр авч болно.";
+export const pickupInfo = (address: string): string =>
+	`Болно оо, ирээд авч болно. Хаяг: ${address}. Хэдэн цагт ирэхээ бичээрэй.`;
 export const IMAGE_UNREADABLE = "Зураг харагдахгүй байна, дахин явуулна уу.";
 export const ERROR = "Шалгаад хэлье";
 

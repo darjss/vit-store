@@ -47,7 +47,14 @@ import {
 	type PaymentTickResult,
 } from "./conversation-payments";
 import { ConversationStore, type InboxRow, type TurnOutcome } from "./conversation-store";
-import { formatExternalBankDetails, HANDOFF, IMAGE_UNREADABLE, mnt, STOREPAY_LINK } from "./copy";
+import {
+	formatExternalBankDetails,
+	HANDOFF,
+	IMAGE_UNREADABLE,
+	mnt,
+	pickupInfo,
+	STOREPAY_LINK,
+} from "./copy";
 import type { Env } from "./env";
 import { errorFields, log, logError, turnFailedLog, turnLog } from "./log";
 import { createModel, modelName, providerOptions } from "./model";
@@ -1106,9 +1113,10 @@ export class Conversation extends Agent<Env> {
 		sendKey: string,
 		extraLines?: Array<string>,
 		opts?: HandoffAlertOptions,
+		message = HANDOFF,
 	): Promise<void> {
 		this.store.clearLastOutbound();
-		await this.io().sendPart(sendKey, { message: HANDOFF });
+		await this.io().sendPart(sendKey, { message });
 		const { alert, alertStatus } = await this.sendHandoffAlert(
 			reason,
 			`${sendKey}:alert`,
@@ -1151,7 +1159,9 @@ export class Conversation extends Agent<Env> {
 		}
 		const trimmedNote = note?.trim();
 		const extraLines = trimmedNote ? [`Тайлбар: ${trimmedNote}`] : undefined;
-		await this.handoffToAdmin(reason, `${turnId}:handoff`, extraLines);
+		const address = this.env.PICKUP_ADDRESS?.trim();
+		const message = reason === "pickup" && address ? pickupInfo(address) : HANDOFF;
+		await this.handoffToAdmin(reason, `${turnId}:handoff`, extraLines, undefined, message);
 	}
 
 	private async sendFollowupAlert(

@@ -1,5 +1,6 @@
 ---
 import Layout from "@/layouts/Layout.astro";
+import { deliveryFee } from "@vit/shared/constants";
 import { AltArrowDownIcon as IconArrowDown } from "@solar-icons/solid/linear";
 
 export const prerender = true;
@@ -41,7 +42,7 @@ const faqs = [
     q: "Захиалгаа хэрхэн хянах вэ?",
   },
   {
-    a: "Улаанбаатар хотод хүргэлтийн хураамж стандарт 7,000₮. Хөдөө орон нутаг руу хүргэхдээ 'Замын Унаа'-ар илгээдэг бөгөөд тээврийн зардал хүлээн авагчийн хариуцах болно.",
+    a: `Улаанбаатар хотод хүргэлтийн хураамж стандарт ${deliveryFee.toLocaleString("en-US")}₮. Хөдөө орон нутаг руу хүргэхдээ 'Замын Унаа'-ар илгээдэг бөгөөд тээврийн зардал хүлээн авагчийн хариуцах болно.`,
     q: "Хүргэлтийн хураамж хэд вэ?",
   },
   {

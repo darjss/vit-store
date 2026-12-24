@@ -87,6 +87,7 @@ const REASON_LABELS = new Map<string, string>([
 	["payment_ambiguous", "Олон төлбөр давхцсан"],
 	["payment_total_unknown", "Захиалгын нийт дүнг баталгаажуулах"],
 	["payment_unmatched", "Төлбөр таарсангүй (шалгах)"],
+	["pickup", "Өөрөө ирж авна (цагаа тохирох)"],
 	["receipt_auto_confirmed", "Баримтаар баталгаажлаа"],
 	["storepay_insist", "StorePay хүссэн (линк илгээсэн)"],
 	["transfer_claim", "Шилжүүлсэн гэж мэдэгдлээ"],

@@ -9,9 +9,8 @@ import { getStoreBackend } from "../backend";
 import { withTimeout } from "../store";
 import type { CapturedDraft } from "./shadow";
 
-// Hand-answered orders still frequently use Mom's legacy 5,000₮ delivery fee
-// alongside the current 7,000₮ storefront fee.
-const ACCEPTED_DELIVERY_FEES = [5000, deliveryFee] as const;
+// Chats from before the fee became 5,000₮ can still quote 7,000₮.
+const ACCEPTED_DELIVERY_FEES = [deliveryFee, 7000] as const;
 
 export const draftSubtotal = (draft: Pick<CapturedDraft, "items">) =>
 	draft.items.reduce((sum, i) => sum + i.price * i.qty, 0);
