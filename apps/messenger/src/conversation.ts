@@ -6,6 +6,7 @@ import { zernioMessageEventSchema } from "./admit";
 import { isAffirmativeConfirm, listingKey, parseTransferDonePayload, phonesInText } from "./cart";
 import {
 	HUMAN_IDLE_RESET_MS,
+	PHOTO_ONLY_WAIT_MS,
 	transition,
 	withoutFollowupThrottleUpdate,
 	type ControlEffect,
@@ -28,6 +29,7 @@ import {
 	toSeedModelMessages,
 	turnIdFor,
 	type AttachmentItem,
+	isStickerAttachment,
 	type InboundItem,
 } from "./conversation-helpers";
 import {
@@ -85,6 +87,8 @@ const REPROCESS_MAX_AGE_MS = 10 * 60_000;
 const FALLBACK_TEXT = "Шалгаад хэлье.";
 const HUMAN_SETTLE_MS = 15_000;
 const DUP_REPLY_WINDOW_MS = 15_000;
+const PHOTO_RETURN_MARGIN_MS = 60_000;
+const ADMIN_PHOTO_LIMIT = 4;
 const lastReplySigSchema = v.object({ at: v.number(), sig: v.string() });
 // Meta Page Instant Reply echoes back as outgoing with sentVia=null; never treat it as a human reply.
 const META_AUTO_REPLIES = new Set([
@@ -105,6 +109,15 @@ const isHumanOutgoing = (m: ListedMessage, floorAt: number, now: number): number
 		(m.sentVia === null && (m.senderName === "You" || now - at > HUMAN_SETTLE_MS))
 		? at
 		: undefined;
+};
+
+// The photos in a message that holds nothing else. Text or a thumbs-up sticker
+// means the admin answered, so that message gives none.
+const photosOnly = (m: ListedMessage): Array<AttachmentItem> => {
+	const attachments = (m.attachments ?? []).map((a) => ({ type: a.type ?? "", url: a.url }));
+	return (m.message ?? "").trim().length > 0 || attachments.some(isStickerAttachment)
+		? []
+		: attachments.filter((a) => a.type === "image" && Boolean(a.url));
 };
 
 const latestHumanOutgoingAt = (
@@ -500,6 +513,70 @@ export class Conversation extends Agent<Env> {
 			this.store.markInboxDone(seg.row.event_id);
 		}
 		await flush();
+		await this.armPhotoOnlyReturn();
+	}
+
+	// The admin often drops a product photo and leaves. When the customer answers
+	// it and the admin stays quiet, the bot takes the chat back.
+	private async armPhotoOnlyReturn(waitMs = PHOTO_ONLY_WAIT_MS): Promise<void> {
+		const control = this.store.controlState();
+		if (
+			control.state !== "human_active" ||
+			control.origin !== "manual" ||
+			this.store.droppedInboxRows(control.lastHumanAt).length === 0 ||
+			this.getSchedules().some((s) => s.callback === "returnAfterPhotoOnly")
+		) {
+			return;
+		}
+		await this.schedule(Math.ceil(waitMs / 1000), "returnAfterPhotoOnly", {});
+	}
+
+	async returnAfterPhotoOnly(): Promise<void> {
+		const { messages, ok } = await this.syncControlFromZernio();
+		const now = Date.now();
+		const control = this.store.controlState(now);
+		if (!ok || control.state !== "human_active" || control.origin !== "manual") {
+			return;
+		}
+		const fromAdmin = messages.filter(
+			(m) => isHumanOutgoing(m, control.startedAt - 1, now) !== undefined,
+		);
+		const photos = fromAdmin
+			.toSorted((a, b) => Date.parse(a.createdAt ?? "") - Date.parse(b.createdAt ?? ""))
+			.map(photosOnly);
+		if (photos.length === 0 || photos.some((sent) => sent.length === 0)) {
+			return;
+		}
+		// Older rows would be read as failed messages and alert the admin.
+		const waiting = this.store
+			.droppedInboxRows(control.lastHumanAt)
+			.filter((row) => now - row.at < REPROCESS_MAX_AGE_MS - PHOTO_RETURN_MARGIN_MS);
+		const oldest = waiting[0];
+		if (oldest === undefined) {
+			return;
+		}
+		const waited = now - oldest.at;
+		if (waited < PHOTO_ONLY_WAIT_MS) {
+			await this.schedule(
+				Math.ceil((PHOTO_ONLY_WAIT_MS - waited) / 1000),
+				"returnAfterPhotoOnly",
+				{},
+			);
+			return;
+		}
+		const { effects, next } = transition(control, { kind: "photo_only_timeout" }, now);
+		this.store.setControlState(next);
+		this.applyIngressEffects(effects);
+		log({
+			event: "control_transition",
+			from: control.state,
+			reason: "photo_only",
+			thread: this.name ?? "",
+			to: next.state,
+		});
+		this.store.setMeta("admin_photos", JSON.stringify(photos.flat().slice(-ADMIN_PHOTO_LIMIT)));
+		this.store.requeueInbox(waiting);
+		await this.processItems(this.store.pendingInboxRows());
 	}
 
 	private async routeInboundRow(
@@ -686,7 +763,7 @@ export class Conversation extends Agent<Env> {
 
 		await this.prefillFromHistory();
 		const resolvedItems = await this.resolveQuotedItems(items, recentMessages);
-		const carriedAttachments = this.readPendingAttachments();
+		const carriedAttachments = this.readAttachments("pending_attachments");
 		const effectiveItems: Array<InboundItem> =
 			carriedAttachments.length > 0
 				? [{ attachments: carriedAttachments, id: "carried", text: "" }, ...resolvedItems]
@@ -724,7 +801,12 @@ export class Conversation extends Agent<Env> {
 
 		const adProducts = await this.adProducts();
 		const { result, stepMs } = await this.runModel(
-			[...this.store.historyByTurns(HISTORY_TURNS), this.stateMessage(adProducts), userMessage],
+			[
+				...this.store.historyByTurns(HISTORY_TURNS),
+				this.stateMessage(adProducts),
+				...(await this.adminPhotoMessage()),
+				userMessage,
+			],
 			adProducts,
 		);
 		await this.completeModelTurn({
@@ -744,8 +826,24 @@ export class Conversation extends Agent<Env> {
 		});
 	}
 
-	private readPendingAttachments(): Array<AttachmentItem> {
-		const raw = this.store.getMeta("pending_attachments");
+	// Kept apart from the customer's own photos, which can be payment receipts.
+	private async adminPhotoMessage(): Promise<Array<ModelMessage>> {
+		const attachments = this.readAttachments("admin_photos");
+		if (attachments.length === 0) {
+			return [];
+		}
+		const { photoCount, userMessage } = await buildUserMessages(this.env, [
+			{
+				attachments,
+				id: "admin_photos",
+				text: "[Дэлгүүрийн админ энэ зургийг харилцагчид явуулсан. Харилцагчийн дараагийн мессеж үүнд хариулж байж магадгүй. Төлбөрийн баримт биш.]",
+			},
+		]);
+		return photoCount === 0 ? [] : [userMessage];
+	}
+
+	private readAttachments(key: "admin_photos" | "pending_attachments"): Array<AttachmentItem> {
+		const raw = this.store.getMeta(key);
 		if (raw === undefined) {
 			return [];
 		}
@@ -764,6 +862,9 @@ export class Conversation extends Agent<Env> {
 			this.store.setMeta("pending_attachments", JSON.stringify(attachments.slice(0, 6)));
 		} else if (!superseded) {
 			this.store.deleteMeta("pending_attachments");
+		}
+		if (!superseded) {
+			this.store.deleteMeta("admin_photos");
 		}
 	}
 

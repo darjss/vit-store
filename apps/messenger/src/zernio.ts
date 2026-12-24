@@ -43,6 +43,8 @@ const listedMessageSchema = v.looseObject({
 								]),
 							),
 							subject: v.optional(v.string()),
+							type: v.optional(v.string()),
+							url: v.optional(v.nullable(v.string())),
 						}),
 					),
 				),
